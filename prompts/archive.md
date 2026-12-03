@@ -9,7 +9,7 @@ If no focus was supplied, infer the project and topic from the session.
 
 ## 1. Resolve the archive collection
 
-List collections via the `memory` MCP server (`collections` tool) and check for `journal` or `Coding sessions` (or a collection explicitly requested by the user). If no suitable work-journal collection exists, stop and ask which collection the archive should live in.
+List collections via the `memory` MCP server (`collections` tool) and check for `kit threads` (or a collection explicitly requested by the user). If no suitable work-journal collection exists, stop and ask which collection the archive should live in.
 
 ## 2. Gather evidence
 
