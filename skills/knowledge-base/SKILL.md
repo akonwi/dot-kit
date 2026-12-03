@@ -23,15 +23,15 @@ If the `memory` MCP server is not configured in the current session, inform the 
 
 ## Search and retrieval
 
-1. **Discover collections first:**
-   List the available collections and their descriptions or path-prefix contexts before assuming collection names.
+1. **Discover collections and folder trees first:**
+   List the available collections to see their descriptions, nested `folders` tree (`pathPrefix`, `description`, `documentCount`), and path-prefix contexts before assuming collection or folder names.
 
 2. **Search with lexical queries:**
    - Queries run against SQLite FTS5 (`porter unicode61`) with weighted BM25 ranking across path, title, and body.
    - Multiple words are implicit `AND`: `sqlite migrations`
    - Exact phrases use double quotes: `"schema migration"`
    - Prefix matches use a trailing asterisk on unquoted terms: `migrat*`
-   - Filter by collection when the target collection is known.
+   - Filter by `collections` and/or nested `pathPrefix` when the target collection or subfolder is known.
    - If a query returns too few matches, retry with synonyms or prefix terms.
 
 3. **Retrieve full context:**
