@@ -7,9 +7,21 @@ Optional focus supplied by the user: $@
 
 If no focus was supplied, infer the project and topic from the session.
 
-## 1. Resolve the archive collection
+## 1. Resolve the project collection and path structure
 
-List collections via the `memory` MCP server (`collections` tool) and check for `kit threads` (or a collection explicitly requested by the user). If no suitable work-journal collection exists, stop and ask which collection the archive should live in.
+Knowledge in `memory` is organized around **project-level collections** (named after the project or repository slug, such as `kit`, `ranger`, `cubby`, `ard`, `ram`), with a consistent folder hierarchy inside each collection:
+
+- `<project>/threads/YYYY-MM-DD-<topic>.md` — archived Kit sessions and work journals
+- `<project>/notes/<topic>.md` — technical explorations, reference notes, and research
+- `<project>/decisions/<topic>.md` — architecture and design decisions (when stored outside the repo)
+
+When resolving where to write:
+
+1. Infer the project name from the session's repository or working directory (or user-supplied focus).
+2. Call `collections` in the `memory` MCP namespace to inspect existing collections and their folder trees.
+3. If a collection for the project already exists, archive this session under `<project>/threads/YYYY-MM-DD-<topic>.md` (or follow the collection's established thread folder if it uses one).
+4. If the project does not have its own collection yet, create the `<project>` collection with a concise description via `collection_save` (and set a context description for `threads`) before writing `<project>/threads/YYYY-MM-DD-<topic>.md`.
+5. Only fall back to a general collection (such as `notes` or `kit threads`) when the session is not tied to any specific project.
 
 ## 2. Gather evidence
 
@@ -27,10 +39,10 @@ Do not claim work that was merely proposed. Distinguish committed work from unco
 
 ## 3. Find an existing entry
 
-Before writing, search the target collection via `memory` (`search` / `list`) for the project, topic, date, and distinctive decisions.
+Before writing, search the target project collection via `memory` (`search` / `list` with `pathPrefix: "threads"`) for the topic, date, and distinctive decisions.
 
 - Update an existing entry (via `patch` or `write` with `expectedHash`) when it clearly represents the same work thread/session.
-- Otherwise create `YYYY-MM-DD-<project-or-topic>.md` in the target collection.
+- Otherwise create `<project>/threads/YYYY-MM-DD-<topic>.md`.
 - If that filename belongs to different work, add a concise distinguishing suffix instead of overwriting it.
 
 ## 4. Write durable Markdown
@@ -70,13 +82,13 @@ Never archive:
 
 ## 5. Verify
 
-Writes and patches in `memory` are indexed synchronously. After writing or updating the entry, run a focused `search` in the target collection for distinctive verification terms and confirm that the intended virtual path and revision are returned.
+Writes and patches in `memory` are indexed synchronously. After writing or updating the entry, run a focused `search` in the target collection (with `pathPrefix: "threads"`) for distinctive verification terms and confirm that the intended virtual path and revision are returned.
 
 ## 6. Report
 
 Report:
 
-- whether an entry was created or updated;
+- whether an entry was created or updated (and whether a new project collection was initialized);
 - the knowledge-base virtual path, short content ID, and revision number;
 - the main topics preserved;
 - search verification results;
