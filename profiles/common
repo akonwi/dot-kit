@@ -3,7 +3,6 @@ agents/ard-expert.md
 agents/brain.md
 agents/code-reviewer.md
 agents/designer.md
-agents/librarian.md
 agents/user-tester.md
 plugins/autoresearch
 plugins/cowork
