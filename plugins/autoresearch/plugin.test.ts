@@ -12,10 +12,12 @@ process.env.PATH = "/usr/bin:/bin";
 let cwd = "";
 let kit: TestKit;
 let busy = false;
+let stopped = false;
 
 beforeEach(async () => {
   cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "autoresearch-test-")));
   busy = false;
+  stopped = false;
   kit = await startTestPlugin(setup, {
     pluginId: "autoresearch",
     project: { cwd, git: null },
@@ -29,7 +31,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await kit.shutdown();
+  if (!stopped) await kit.shutdown();
+  rmSync(cwd, { recursive: true, force: true });
 });
 
 const text = (result: { content: Array<{ type: string; text?: string }> }) =>
@@ -64,10 +67,10 @@ test("a goal starts the loop, experiments are logged, and completed turns resume
   expect(lines[1]).toMatchObject({ commit: "abc123", metric: 12, status: "keep", description: "Baseline" });
   expect(kit.footer.get("status")?.map((segment) => segment.text).join("")).toContain("1 runs 1 kept");
 
-  await kit.emit("turn.completed", { sessionId: "session-test", turn: { id: "turn_1", messages: [] } });
+  await kit.emit("turn.completed", { sessionId: "session-test", turn: { id: "turn-1", messages: [] } });
   expect(kit.messages.at(-1)).toMatchObject({
     text: expect.stringContaining("Run the next autoresearch iteration now."),
-    idempotencyKey: "autoresearch-resume-turn_1",
+    idempotencyKey: "autoresearch-resume-turn-1",
   });
 });
 
@@ -108,10 +111,10 @@ test("after off, a rename or cwd change does not restart the loop", async () => 
   await startThenStop();
   // The turn that was running when the user stopped it logs one more experiment.
   await kit.callTool("log_experiment", { commit: "b", metric: 11, status: "keep", description: "In flight" });
-  await completeTurn("turn_1");
+  await completeTurn("turn-1");
   await kit.emit("session.changed", { id: "session-test", name: "Renamed" });
   await kit.emit("project.changed", { cwd, git: null });
-  await completeTurn("turn_2");
+  await completeTurn("turn-2");
   expect(resumes()).toBe(0);
 });
 
@@ -120,7 +123,7 @@ test("after off, init_experiment does not restart the loop and says so", async (
   const result = text(await kit.callTool("init_experiment", { name: "Speed", metric_name: "total_ms" }));
   expect(result).toContain("Autoresearch is off: the user stopped it.");
   await kit.callTool("log_experiment", { commit: "b", metric: 11, status: "keep", description: "Again" });
-  await completeTurn("turn_1");
+  await completeTurn("turn-1");
   expect(resumes()).toBe(0);
 });
 
@@ -128,15 +131,18 @@ test("the goal command restarts the loop after off", async () => {
   await startThenStop();
   await kit.runCommand("autoresearch", "make it faster still");
   await kit.callTool("log_experiment", { commit: "b", metric: 11, status: "keep", description: "Resumed" });
-  await completeTurn("turn_1");
+  await completeTurn("turn-2");
   expect(resumes()).toBe(1);
 });
 
-test("init_experiment starts the loop without the command, as the skill does", async () => {
+test("a before/after measurement with init, run and log does not arm a loop", async () => {
   await kit.callTool("init_experiment", { name: "Speed", metric_name: "total_ms" });
-  await kit.callTool("log_experiment", { commit: "a", metric: 12, status: "keep", description: "Baseline" });
-  await completeTurn("turn_1");
-  expect(resumes()).toBe(1);
+  for (const metric of [12, 11]) {
+    await kit.callTool("run_experiment", { command: `echo METRIC total_ms=${metric}` });
+    await kit.callTool("log_experiment", { commit: "a", metric, status: "keep", description: "Measurement" });
+  }
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(0);
 });
 
 test("off while the goal command waits for its before hook cancels the kickoff", async () => {
@@ -153,8 +159,236 @@ test("off while the goal command waits for its before hook cancels the kickoff",
   await kit.runCommand("autoresearch", "off");
   rmSync(gate);
   await starting;
-  await completeTurn("turn_1");
+  await completeTurn("turn-1");
   expect(kit.messages).toEqual([]);
   expect(kit.toasts.map((toast) => toast.title)).not.toContain("Autoresearch mode ON");
 });
 
+
+const logResult = () => kit.callTool("log_experiment", {
+  commit: "a", metric: 12, status: "discard", description: "No improvement",
+});
+const init = () => kit.callTool("init_experiment", { name: "Speed", metric_name: "total_ms" });
+const footerText = () => kit.footer.get("status")?.map((segment) => segment.text).join("");
+
+test("a goal and a log call without init cannot cause a resume without a JSONL", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  const result = await logResult();
+  // Old versions wrote a result-only file. Remove it to exercise the missing-file
+  // case at turn completion even with the old in-memory counter still set.
+  const log = path.join(cwd, "autoresearch.jsonl");
+  const wroteLog = existsSync(log);
+  rmSync(log, { force: true });
+  await kit.emit("session.changed", { id: "session-test", name: "Renamed" });
+  await completeTurn("turn-1");
+  await completeTurn("turn-2");
+  expect(resumes()).toBe(0);
+  expect(wroteLog).toBe(false);
+  expect(text(result)).toContain("Initialize an experiment");
+});
+
+test("an initialized loop does not resume after moving to a directory with no state", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  const other = path.join(cwd, "other");
+  mkdirSync(other);
+  await kit.emit("project.changed", { cwd: other, git: null });
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(0);
+});
+
+test("a turn with no new result does not keep receiving resumes", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  await completeTurn("turn-1");
+  await completeTurn("turn-2");
+  expect(resumes()).toBe(1);
+});
+
+test("by default, ten logged experiments exhaust the loop budget", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  await completeTurn("turn-1");
+  const resume = kit.messages.at(-1)?.text;
+  for (let i = 2; i < 10; i++) await logResult();
+  const last = await logResult();
+  await completeTurn("turn-2");
+  expect(resumes()).toBe(1);
+  expect(resume).toContain("1/10 experiments");
+  expect(footerText()).toContain("10/10 experiments");
+  expect(text(last)).toContain("Maximum experiments reached (10)");
+  expect(text(await kit.callTool("run_experiment", { command: "echo not-run" }))).not.toContain("not-run");
+});
+
+test("maxIterations overrides the bound and unlogged executions count", async () => {
+  writeFileSync(path.join(cwd, "autoresearch.config.json"), '{"maxIterations": 1}');
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  const run = (command: string) => kit.callTool("run_experiment", { command });
+  expect(text(await run("echo first"))).toContain("first");
+  expect(text(await run("echo second"))).toContain("Maximum experiments reached (1)");
+  await logResult();
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(0);
+});
+
+test.each(["active", "off", "queued"])("a fresh plugin generation never restores an %s loop", async (mode) => {
+  if (mode === "queued") busy = true;
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  if (mode === "off") await kit.runCommand("autoresearch", "off");
+  await kit.shutdown();
+  stopped = true;
+  kit = await startTestPlugin(setup, { pluginId: "autoresearch", project: { cwd, git: null } });
+  stopped = false;
+  // A new measurement segment is still allowed; init must not re-arm the loop.
+  await init();
+  await logResult();
+  await completeTurn("turn-1");
+  expect(kit.messages).toEqual([]);
+});
+
+test.each(["off", "shutdown"])("%s cancels a running kickoff hook", async (action) => {
+  const started = path.join(cwd, "started");
+  const finished = path.join(cwd, "finished");
+  mkdirSync(path.join(cwd, "autoresearch.hooks"));
+  const hook = path.join(cwd, "autoresearch.hooks", "before.sh");
+  writeFileSync(hook, `#!/bin/bash
+touch ${JSON.stringify(started)}
+sleep 0.5
+touch ${JSON.stringify(finished)}
+`, { mode: 0o755 });
+  const kickingOff = kit.runCommand("autoresearch", "make it faster").catch(() => {});
+  for (let i = 0; i < 40 && !existsSync(started); i++) await Bun.sleep(10);
+  expect(existsSync(started)).toBe(true);
+  if (action === "off") await kit.runCommand("autoresearch", "off");
+  else { await kit.shutdown(); stopped = true; }
+  await Bun.sleep(550);
+  expect(existsSync(finished)).toBe(false);
+  expect(kit.messages).toEqual([]);
+  if (!stopped) await kickingOff;
+});
+
+test("a deleted config cannot earn a resume, even without a context change", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  writeFileSync(path.join(cwd, "autoresearch.jsonl"), '{"run":1,"metric":12}\n');
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(0);
+});
+
+test("a completed turn from another session cannot spend this session's progress", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  await kit.emit("turn.completed", { sessionId: "another-session", turn: { id: "foreign_turn", messages: [] } });
+  expect(resumes()).toBe(0);
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(1);
+});
+
+test("a different session can see a worktree's saved results but cannot inherit its loop", async () => {
+  const worktree = path.join(cwd, "worktree");
+  mkdirSync(worktree);
+  await kit.emit("project.changed", { cwd: worktree, git: null });
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  const other = await startTestPlugin(setup, {
+    pluginId: "autoresearch", project: { cwd, git: null }, session: { id: "other", name: null },
+  });
+  const completeOther = (id: string) => other.emit("turn.completed", { sessionId: "other", turn: { id, messages: [] } });
+  try {
+    expect(text(await other.callTool("run_experiment", { command: "echo METRIC total_ms=12" }))).toContain("Parsed metrics:");
+    expect(existsSync(path.join(cwd, "autoresearch.jsonl"))).toBe(false);
+    await completeOther("turn-1");
+    await other.emit("project.changed", { cwd: worktree, git: null });
+    await other.emit("session.changed", { id: "other", name: "Renamed" });
+    expect(other.footer.get("status")?.map(({ text }) => text).join("")).toContain("1 runs");
+    await other.callTool("log_experiment", { commit: "a", metric: 12, status: "discard", description: "Manual log" });
+    await completeOther("turn-2");
+    expect(other.messages).toEqual([]);
+    await completeTurn("turn-1");
+    expect(resumes()).toBe(1);
+  } finally {
+    await other.shutdown();
+  }
+});
+
+test("a user taking over a turn does not get a delayed resume", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  busy = true;
+  await completeTurn("turn-1");
+  busy = false;
+  await completeTurn("turn-2");
+  expect(resumes()).toBe(0);
+});
+
+test("a new segment cannot refill an active loop's budget", async () => {
+  writeFileSync(path.join(cwd, "autoresearch.config.json"), '{"maxIterations": 2}');
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  await init();
+  expect(text(await logResult())).toContain("Maximum experiments reached (2)");
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(0);
+});
+
+test("off cancels the benchmark process group, even if it ignores TERM", async () => {
+  const started = path.join(cwd, "started");
+  const finished = path.join(cwd, "finished");
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  const running = kit.callTool("run_experiment", {
+    command: `trap '' TERM; touch ${JSON.stringify(started)}; sleep 0.5; touch ${JSON.stringify(finished)}`,
+  }).catch(() => null);
+  for (let i = 0; i < 40 && !existsSync(started); i++) await Bun.sleep(10);
+  expect(existsSync(started)).toBe(true);
+  await kit.runCommand("autoresearch", "off");
+  expect(await running).toBeNull();
+  expect(existsSync(finished)).toBe(false);
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(0);
+});
+
+test("an unrelated completion in the same session cannot steal a resume", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  await completeTurn("unrelated-turn");
+  expect(resumes()).toBe(0);
+  await completeTurn("turn-1");
+  expect(resumes()).toBe(1);
+});
+
+test("the turn already in progress cannot consume a queued kickoff", async () => {
+  writeFileSync(path.join(cwd, "autoresearch.config.json"), '{"maxIterations": 1}');
+  busy = true;
+  await kit.runCommand("autoresearch", "make it faster");
+  expect(text(await kit.callTool("run_experiment", { command: "echo standalone" }))).toContain("standalone");
+  // A result from the existing user turn must not clear the queued kickoff.
+  await init();
+  await logResult();
+  busy = false;
+  await completeTurn("original-user-turn");
+  expect(kit.messages[0]?.text).toStartWith("Start autoresearch: make it faster");
+  expect(resumes()).toBe(0);
+});
+
+test("a new user turn disarms an old loop if its completion was omitted", async () => {
+  await kit.runCommand("autoresearch", "make it faster");
+  await init();
+  await logResult();
+  await kit.emit("turn.started", { sessionId: "session-test", turnId: "user-turn" });
+  expect(footerText()).toContain("off");
+  await completeTurn("user-turn");
+  expect(resumes()).toBe(0);
+});

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type FooterSegment, isTryLater, type Kit, runPlugin, t, type ToolResult } from "./kit-plugin.ts";
 
+const DEFAULT_MAX_EXPERIMENTS = 10;
 const EXPERIMENT_MAX_LINES = 10;
 const EXPERIMENT_MAX_BYTES = 4 * 1024;
 const CHECKS_MAX_LINES = 80;
@@ -108,7 +109,7 @@ type ExperimentState = {
 	secondaryMetrics: MetricDef[];
 	name: string | null;
 	currentSegment: number;
-	maxExperiments: number | null;
+	maxExperiments: number;
 	confidence: number | null;
 };
 
@@ -116,7 +117,8 @@ type GlimpseState = {
 	windowName: string | null;
 	windowOpen: boolean;
 	lastUpdateAt: number;
-	busy: boolean;
+	update: Promise<void> | null;
+	activity: AbortController;
 };
 
 type GlimpseView = {
@@ -125,8 +127,15 @@ type GlimpseView = {
 };
 
 type AutoresearchRuntime = {
-	autoresearchMode: boolean;
-	experimentsThisSession: number;
+	loopTurnId: string | null;
+	admission: Promise<void> | null;
+	/** One resume is earned by successfully logging a result in this activation. */
+	resumeReady: boolean;
+	/** Charge before running; logging that attempt does not charge a second time. */
+	iterationsUsed: number;
+	unloggedRuns: number;
+	activity: AbortController;
+	retired: boolean;
 	lastRunChecks: { pass: boolean; output: string; duration: number } | null;
 	lastRunDuration: number | null;
 	runningExperiment: { startedAt: number; command: string } | null;
@@ -135,9 +144,6 @@ type AutoresearchRuntime = {
 	pendingKickoff: string | null;
 	/** The user stopped the loop; only `/autoresearch <goal>` starts it again. */
 	stoppedByUser: boolean;
-	/** Bumped by every goal, off, and clear command, so a command that resumes
-	 * after an await can tell that a later one superseded it. */
-	activation: number;
 	glimpse: GlimpseState;
 };
 
@@ -203,23 +209,27 @@ function createExperimentState(): ExperimentState {
 		secondaryMetrics: [],
 		name: null,
 		currentSegment: 0,
-		maxExperiments: null,
+		maxExperiments: DEFAULT_MAX_EXPERIMENTS,
 		confidence: null,
 	};
 }
 
 function createRuntime(): AutoresearchRuntime {
 	return {
-		autoresearchMode: false,
-		experimentsThisSession: 0,
+		loopTurnId: null,
+		admission: null,
+		resumeReady: false,
+		iterationsUsed: 0,
+		unloggedRuns: 0,
+		activity: new AbortController(),
+		retired: false,
 		lastRunChecks: null,
 		lastRunDuration: null,
 		runningExperiment: null,
 		state: createExperimentState(),
 		pendingKickoff: null,
 		stoppedByUser: false,
-		activation: 0,
-		glimpse: { windowName: null, windowOpen: false, lastUpdateAt: 0, busy: false },
+		glimpse: { windowName: null, windowOpen: false, lastUpdateAt: 0, update: null, activity: new AbortController() },
 	};
 }
 
@@ -327,6 +337,19 @@ function parseJsonlEntry(line: string): Record<string, unknown> | null {
 	}
 }
 
+function isExperimentConfig(entry: Record<string, unknown> | null): boolean {
+	return entry?.type === "config" && typeof entry.name === "string" && typeof entry.metricName === "string";
+}
+
+function hasSavedExperiment(workDir: string): boolean {
+	try {
+		return fs.readFileSync(autoresearchJsonlPath(workDir), "utf8")
+			.split("\n").some((line) => isExperimentConfig(parseJsonlEntry(line)));
+	} catch {
+		return false;
+	}
+}
+
 function statusFrom(value: unknown): Status {
 	if (value === "discard" || value === "crash" || value === "checks_failed") return value;
 	return "keep";
@@ -348,7 +371,7 @@ function reconstructStateFromJsonl(content: string): ExperimentState {
 		const entry = parseJsonlEntry(line);
 		if (!entry) continue;
 
-		if (entry.type === "config") {
+		if (isExperimentConfig(entry)) {
 			if (state.results.length > 0) {
 				segment += 1;
 				state.secondaryMetrics = [];
@@ -399,10 +422,10 @@ function isAutoresearchShCommand(command: string): boolean {
 function killTree(pid: number | undefined): void {
 	if (!pid || pid <= 0) return;
 	try {
-		process.kill(-pid, "SIGTERM");
+		process.kill(-pid, "SIGKILL");
 	} catch {
 		try {
-			process.kill(pid, "SIGTERM");
+			process.kill(pid, "SIGKILL");
 		} catch {
 			// Process may have exited.
 		}
@@ -420,6 +443,7 @@ async function runProcess(
 		stdin?: string;
 	},
 ): Promise<ProcessResult> {
+	options.signal?.throwIfAborted();
 	const startedAt = Date.now();
 	return new Promise((resolve) => {
 		let output = "";
@@ -485,8 +509,8 @@ async function runProcess(
 	});
 }
 
-async function exec(command: string, args: string[], cwd: string, timeoutMs = 10_000): Promise<ProcessResult> {
-	return runProcess(command, args, { cwd, timeoutMs });
+async function exec(command: string, args: string[], cwd: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<ProcessResult> {
+	return runProcess(command, args, { cwd, timeoutMs, signal });
 }
 
 function autoresearchJsonlPath(workDir: string): string {
@@ -522,11 +546,11 @@ function resolveWorkDir(cwd: string): string {
 	return path.resolve(cwd, workingDir);
 }
 
-function readMaxExperiments(cwd: string): number | null {
+function readMaxExperiments(cwd: string): number {
 	const maxIterations = readConfig(cwd).maxIterations;
-	return typeof maxIterations === "number" && Number.isFinite(maxIterations) && maxIterations > 0
-		? Math.floor(maxIterations)
-		: null;
+	return typeof maxIterations === "number" && Number.isSafeInteger(maxIterations) && maxIterations > 0
+		? maxIterations
+		: DEFAULT_MAX_EXPERIMENTS;
 }
 
 function validateWorkDir(cwd: string): string | null {
@@ -572,14 +596,16 @@ function isExecutableFile(filePath: string): boolean {
 	}
 }
 
-async function runHook(payload: HookPayload): Promise<string | null> {
+async function runHook(payload: HookPayload, signal: AbortSignal): Promise<string | null> {
 	const script = hookScriptPath(payload.cwd, payload.event);
 	if (!isExecutableFile(script)) return null;
 	const result = await runProcess("bash", [script], {
 		cwd: payload.cwd,
 		timeoutMs: HOOK_TIMEOUT_MS,
+		signal,
 		stdin: JSON.stringify(payload),
 	});
+	if (signal.aborted) return null;
 	appendHookLogEntry(payload.cwd, payload.event, result);
 	const output = result.output.trim();
 	if (result.timedOut) return `[${payload.event} hook timed out after ${HOOK_TIMEOUT_MS / 1000}s]`;
@@ -620,9 +646,33 @@ function footerFailed(error: unknown): void {
 	console.error("Autoresearch footer update failed:", error);
 }
 
+function segmentCount(state: ExperimentState): number {
+	return currentResults(state.results, state.currentSegment).length;
+}
+
+function budgetUsed(runtime: AutoresearchRuntime): number {
+	return Math.max(segmentCount(runtime.state), runtime.iterationsUsed);
+}
+
+function pauseLoop(runtime: AutoresearchRuntime): void {
+	runtime.loopTurnId = null;
+	runtime.pendingKickoff = null;
+	runtime.resumeReady = false;
+}
+
+function cancelActivity(runtime: AutoresearchRuntime): void {
+	pauseLoop(runtime);
+	runtime.activity.abort(new Error("Autoresearch activity stopped."));
+	runtime.admission = null;
+	runtime.activity = new AbortController();
+	runtime.lastRunChecks = null;
+	runtime.lastRunDuration = null;
+	runtime.runningExperiment = null;
+}
+
 function updateFooter(kit: Kit, runtime: AutoresearchRuntime): void {
 	const state = runtime.state;
-	if (!runtime.autoresearchMode && state.results.length === 0 && !runtime.runningExperiment) {
+	if (!runtime.loopTurnId && state.name === null && state.results.length === 0 && !runtime.runningExperiment) {
 		kit.footer.clear("status").catch(footerFailed);
 		return;
 	}
@@ -641,6 +691,7 @@ function updateFooter(kit: Kit, runtime: AutoresearchRuntime): void {
 		{ text: String(kept), style: { fg: "toolText" } },
 		{ text: " kept", style: { fg: "textMuted" } },
 	);
+	content.push({ text: ` │ ${budgetUsed(runtime)}/${state.maxExperiments} experiments${runtime.loopTurnId ? "" : " · off"}`, style: { fg: "textMuted" } });
 	if (best !== null) {
 		content.push(
 			{ text: " │ best ", style: { fg: "textMuted" } },
@@ -667,7 +718,8 @@ function autoresearchHelp(): string {
 		"Usage: /autoresearch [off|clear|<text>]",
 		"",
 		"<text> enters autoresearch mode and starts or resumes the loop.",
-		"off leaves autoresearch mode.",
+		"off stops the loop and cancels in-flight autoresearch work.",
+		`Default budget: ${DEFAULT_MAX_EXPERIMENTS} experiments; set maxIterations in autoresearch.config.json to override.`,
 		"clear deletes autoresearch.jsonl and turns autoresearch mode off.",
 		"",
 		"Examples:",
@@ -681,15 +733,8 @@ function autoresearchHelp(): string {
 // (https://github.com/bjesuiter/glimpse-cli). Degrades to a no-op when
 // the `glimpse` binary is not installed.
 
-let glimpseAvailability: Promise<boolean> | null = null;
-
-function glimpseAvailable(cwd: string): Promise<boolean> {
-	if (!glimpseAvailability) {
-		glimpseAvailability = exec("bash", ["-c", "command -v glimpse"], cwd, 5000)
-			.then((result) => result.exitCode === 0 && result.output.trim().length > 0)
-			.catch(() => false);
-	}
-	return glimpseAvailability;
+function glimpseAvailable(cwd: string): boolean {
+	return Bun.which("glimpse", { cwd }) !== null;
 }
 
 /**
@@ -701,10 +746,12 @@ async function runGlimpse(
 	cwd: string,
 	stdin?: string,
 	timeoutMs = 15_000,
+	signal?: AbortSignal,
 ): Promise<ProcessResult> {
 	return runProcess("bash", ["-c", 'exec glimpse "$@"', "glimpse", ...args], {
 		cwd,
 		timeoutMs,
+		signal,
 		stdin,
 	});
 }
@@ -715,12 +762,14 @@ async function glimpseShow(
 	cwd: string,
 ): Promise<void> {
 	if (!glimpse.windowName) return;
+	const signal = glimpse.activity.signal;
 	if (glimpse.windowOpen) {
 		const set = await runGlimpse(
 			["set-html", "-w", glimpse.windowName, "-"],
 			cwd,
 			html,
 			10_000,
+			signal,
 		);
 		if (set.exitCode === 0) return;
 		glimpse.windowOpen = false;
@@ -739,14 +788,21 @@ async function glimpseShow(
 		],
 		cwd,
 		html,
+		undefined,
+		signal,
 	);
 	glimpse.windowOpen = open.exitCode === 0;
 }
 
 async function glimpseClose(glimpse: GlimpseState, cwd: string): Promise<void> {
-	if (!glimpse.windowName || !glimpse.windowOpen) return;
+	glimpse.activity.abort();
+	await glimpse.update;
+	// An interrupted open may already have sent its request to the window app.
+	if (!glimpse.windowName) return;
+	const name = glimpse.windowName;
+	glimpse.windowName = null;
 	glimpse.windowOpen = false;
-	await runGlimpse(["close", "-w", glimpse.windowName], cwd, undefined, 5000);
+	await runGlimpse(["close", "-w", name], cwd, undefined, 750);
 }
 
 /**
@@ -762,21 +818,21 @@ async function updateGlimpseDashboard(
 	view: GlimpseView,
 	options: { force?: boolean } = {},
 ): Promise<void> {
-	if (!(await glimpseAvailable(cwd))) return;
+	if (runtime.retired || !glimpseAvailable(cwd)) return;
 	const glimpse = runtime.glimpse;
+	const activity = runtime.activity.signal;
+	if (view.final && glimpse.update) await glimpse.update;
+	if (activity.aborted || runtime.retired) return;
 	const now = Date.now();
 	if (!options.force && now - glimpse.lastUpdateAt < GLIMPSE_UPDATE_INTERVAL_MS) return;
-	if (glimpse.busy) return;
-	glimpse.busy = true;
+	if (glimpse.update || glimpse.activity.signal.aborted) return;
 	glimpse.lastUpdateAt = now;
-	glimpse.windowName ??= `kit-autoresearch-${sessionId.slice(0, 8)}`;
-	try {
-		await glimpseShow(glimpse, renderDashboardHtml(runtime.state, view), cwd);
-	} catch {
+	glimpse.windowName ??= `kit-autoresearch-${sessionId.slice(0, 8)}-${randomBytes(4).toString("hex")}`;
+	glimpse.update = glimpseShow(glimpse, renderDashboardHtml(runtime.state, view), cwd).catch(() => {
 		// Dashboard failures must never break the experiment loop.
-	} finally {
-		glimpse.busy = false;
-	}
+	});
+	await glimpse.update;
+	glimpse.update = null;
 }
 
 function escapeHtml(text: string): string {
@@ -888,21 +944,25 @@ function renderDashboardHtml(state: ExperimentState, view: GlimpseView): string 
 </body></html>`;
 }
 
-function composeResumeMessage(): string {
+function composeResumeMessage(runtime: AutoresearchRuntime): string {
 	return [
 		"Run the next autoresearch iteration now.",
+		`Budget: ${budgetUsed(runtime)}/${runtime.state.maxExperiments} experiments used. Stop at the limit or when the goal is met.`,
 		"Use persisted autoresearch state as needed, pick the most promising hypothesis, then call autoresearch__run_experiment and autoresearch__log_experiment.",
 		BENCHMARK_GUARDRAIL,
 	].join(" ");
 }
 
 export async function setup(kit: Kit) {
-	const runtimes = new Map<string, AutoresearchRuntime>();
+	let runtime = createRuntime();
+	let sessionId = kit.session.id;
+	let projectCwd = kit.project.cwd;
+	let workDir = resolveWorkDir(projectCwd);
 	let glimpseMissingToastShown = false;
+	const retiring = new Set<Promise<void>>();
 
-	async function maybeToastGlimpseMissing(cwd: string): Promise<void> {
-		if (glimpseMissingToastShown) return;
-		if (await glimpseAvailable(cwd)) return;
+	function maybeToastGlimpseMissing(cwd: string): void {
+		if (glimpseMissingToastShown || glimpseAvailable(cwd)) return;
 		glimpseMissingToastShown = true;
 		kit.ui.toast({
 			title: "Autoresearch dashboard unavailable",
@@ -912,28 +972,35 @@ export async function setup(kit: Kit) {
 		});
 	}
 
-	function runtimeForSession(sessionId = kit.session.id): AutoresearchRuntime {
-		let runtime = runtimes.get(sessionId);
-		if (!runtime) {
+	async function retireRuntime(old: AutoresearchRuntime, oldWorkDir: string): Promise<void> {
+		old.retired = true;
+		cancelActivity(old);
+		await glimpseClose(old.glimpse, oldWorkDir);
+	}
+
+	function runtimeForSession(): AutoresearchRuntime {
+		const nextCwd = kit.project.cwd;
+		const nextWorkDir = resolveWorkDir(nextCwd);
+		if (sessionId !== kit.session.id || projectCwd !== nextCwd || workDir !== nextWorkDir) {
+			const cleanup = retireRuntime(runtime, workDir);
+			retiring.add(cleanup);
+			void cleanup.then(() => retiring.delete(cleanup), () => retiring.delete(cleanup));
 			runtime = createRuntime();
-			runtimes.set(sessionId, runtime);
+			sessionId = kit.session.id;
+			projectCwd = nextCwd;
+			workDir = nextWorkDir;
+			reconstructRuntime(runtime, projectCwd);
 		}
 		return runtime;
 	}
 
 	function reconstructRuntime(runtime: AutoresearchRuntime, cwd: string): void {
-		const workDir = resolveWorkDir(cwd);
-		runtime.state = createExperimentState();
-		runtime.state.maxExperiments = readMaxExperiments(cwd);
-		const jsonlPath = autoresearchJsonlPath(workDir);
-		if (fs.existsSync(jsonlPath)) {
-			try {
-				runtime.state = reconstructStateFromJsonl(fs.readFileSync(jsonlPath, "utf8"));
-				runtime.state.maxExperiments = readMaxExperiments(cwd);
-			} catch {
-				// Keep empty state if reconstruction fails.
-			}
+		try {
+			runtime.state = reconstructStateFromJsonl(fs.readFileSync(autoresearchJsonlPath(resolveWorkDir(cwd)), "utf8"));
+		} catch {
+			runtime.state = createExperimentState();
 		}
+		runtime.state.maxExperiments = readMaxExperiments(cwd);
 		updateFooter(kit, runtime);
 	}
 
@@ -945,30 +1012,72 @@ export async function setup(kit: Kit) {
 		});
 	}
 
-	// Kit admits a message only when the session is idle. A busy rejection means
-	// the user or queued input took over; the next completed turn tries again.
-	function continueLoop(runtime: AutoresearchRuntime, completedTurnId: string): void {
-		if (!runtime.autoresearchMode) return;
-		const kickoff = runtime.pendingKickoff;
-		const message = kickoff ?? composeResumeMessage();
-		// Keyed by the completed turn so a repeated completion cannot resume twice.
-		const idempotencyKey = `autoresearch-${kickoff ? "kickoff" : "resume"}-${completedTurnId}`;
-		kit.session.submitMessage(message, { idempotencyKey }).then(
-			() => {
-				if (runtime.pendingKickoff === kickoff) runtime.pendingKickoff = null;
+	function submitLoopMessage(
+		runtime: AutoresearchRuntime,
+		message: string,
+		kickoff: boolean,
+		signal: AbortSignal,
+		completedTurnId?: string,
+	): Promise<void> {
+		const idempotencyKey = completedTurnId && `autoresearch-${kickoff ? "kickoff" : "resume"}-${completedTurnId}`;
+		const admission = kit.session.submitMessage(message, { idempotencyKey, signal }).then(
+			({ turnId }) => {
+				if (signal.aborted) return;
+				runtime.pendingKickoff = null;
+				runtime.loopTurnId = turnId;
+				updateFooter(kit, runtime);
+				if (kickoff) kit.ui.toast({ title: "Autoresearch mode ON", variant: "info" });
 			},
 			(error: unknown) => {
-				if (!isTryLater(error, "session_busy")) warnSubmissionFailed(error);
+				if (signal.aborted) return;
+				const busy = isTryLater(error, "session_busy");
+				if (kickoff && busy) {
+					runtime.pendingKickoff = message;
+					if (!completedTurnId) kit.ui.toast({
+						title: "Autoresearch queued",
+						subtitle: "It will start when the current turn finishes.",
+						variant: "info",
+					});
+					return;
+				}
+				pauseLoop(runtime);
+				updateFooter(kit, runtime);
+				if (!busy) warnSubmissionFailed(error);
 			},
-		);
+		).finally(() => {
+			if (runtime.admission === admission) runtime.admission = null;
+		});
+		runtime.admission = admission;
+		return admission;
+	}
+
+	async function continueLoop(runtime: AutoresearchRuntime, completedTurnId: string): Promise<void> {
+		// A fast turn can complete before Kit's submission response is handled.
+		const signal = runtime.activity.signal;
+		if (runtime.admission) await runtime.admission;
+		if (signal.aborted) return;
+		if (runtime.pendingKickoff) {
+			await submitLoopMessage(runtime, runtime.pendingKickoff, true, signal, completedTurnId);
+			return;
+		}
+		if (runtime.loopTurnId !== completedTurnId) return;
+		runtime.loopTurnId = null;
+		if (!runtime.resumeReady || runtime.state.name === null ||
+			!hasSavedExperiment(workDir) || budgetUsed(runtime) >= runtime.state.maxExperiments) {
+			pauseLoop(runtime);
+			updateFooter(kit, runtime);
+			return;
+		}
+		runtime.resumeReady = false;
+		await submitLoopMessage(runtime, composeResumeMessage(runtime), false, signal, completedTurnId);
 	}
 
 	await kit.commands.register({
 		id: "autoresearch",
 		description: "Start, stop, clear, or resume autoresearch mode",
 		argName: "off|clear|goal",
-		async execute(args) {
-			const runtime = runtimeForSession(kit.session.id);
+		async execute(args, { signal: requestSignal }) {
+			const runtime = runtimeForSession();
 			const trimmedArgs = args.trim();
 			const command = trimmedArgs.toLowerCase();
 
@@ -978,14 +1087,10 @@ export async function setup(kit: Kit) {
 			}
 
 			if (command === "off") {
-				runtime.autoresearchMode = false;
+				cancelActivity(runtime);
 				runtime.stoppedByUser = true;
-				runtime.activation += 1;
-				runtime.experimentsThisSession = 0;
-				runtime.lastRunChecks = null;
-				runtime.lastRunDuration = null;
-				runtime.runningExperiment = null;
-				runtime.pendingKickoff = null;
+				runtime.iterationsUsed = 0;
+				runtime.unloggedRuns = 0;
 				updateFooter(kit, runtime);
 				if (runtime.state.results.length > 0) {
 					// Leave the window up showing the finalized report.
@@ -1001,31 +1106,30 @@ export async function setup(kit: Kit) {
 				return;
 			}
 
-
 			if (command === "clear") {
 				const workDir = resolveWorkDir(kit.project.cwd);
 				const jsonlPath = autoresearchJsonlPath(workDir);
-				runtime.autoresearchMode = false;
+				cancelActivity(runtime);
 				runtime.stoppedByUser = true;
-				runtime.activation += 1;
-				runtime.experimentsThisSession = 0;
-				runtime.lastRunChecks = null;
-				runtime.lastRunDuration = null;
-				runtime.runningExperiment = null;
 				runtime.state = createExperimentState();
-				runtime.pendingKickoff = null;
+				runtime.iterationsUsed = 0;
+				runtime.unloggedRuns = 0;
 				if (fs.existsSync(jsonlPath)) fs.unlinkSync(jsonlPath);
 				updateFooter(kit, runtime);
-				void glimpseClose(runtime.glimpse, workDir);
+				await glimpseClose(runtime.glimpse, workDir);
+				runtime.glimpse.activity = new AbortController();
+				if (runtime.retired) return;
 				kit.ui.toast({ title: "Autoresearch cleared", subtitle: "Deleted autoresearch.jsonl.", variant: "info" });
 				return;
 			}
 
+			cancelActivity(runtime);
 			reconstructRuntime(runtime, kit.project.cwd);
-			runtime.autoresearchMode = true;
 			runtime.stoppedByUser = false;
-			runtime.pendingKickoff = null;
-			const activation = ++runtime.activation;
+			runtime.iterationsUsed = 0;
+			runtime.unloggedRuns = 0;
+			const activity = runtime.activity.signal;
+			const signal = AbortSignal.any([activity, requestSignal]);
 			const workDir = resolveWorkDir(kit.project.cwd);
 			const rulesLoaded = fs.existsSync(autoresearchMdPath(workDir));
 			const activationSteer = await runHook({
@@ -1034,40 +1138,19 @@ export async function setup(kit: Kit) {
 				next_run: runtime.state.results.length + 1,
 				last_run: readLastRun(workDir),
 				session: buildSessionSnapshot(runtime.state),
-			});
-			// The hook can take up to 30 s; the user may have stopped or restarted
-			// autoresearch meanwhile.
-			if (runtime.activation !== activation) return;
+			}, signal);
+			if (signal.aborted || runtimeForSession() !== runtime) return;
 			const kickoff = rulesLoaded
 				? `Autoresearch mode active. ${trimmedArgs} ${BENCHMARK_GUARDRAIL}`
 				: `Start autoresearch: ${trimmedArgs} ${BENCHMARK_GUARDRAIL}`;
 			updateFooter(kit, runtime);
-			void maybeToastGlimpseMissing(workDir);
+			maybeToastGlimpseMissing(workDir);
 			if (runtime.state.results.length > 0) {
 				void updateGlimpseDashboard(runtime, kit.session.id, workDir, {}, { force: true });
 			}
-			kit.ui.toast({
-				title: "Autoresearch mode ON",
-				subtitle: rulesLoaded ? "Resuming from autoresearch.md." : "No autoresearch.md found; setting up.",
-				variant: "info",
-			});
-			const message = activationSteer ? `${activationSteer}\n\n${kickoff}` : kickoff;
-			try {
-				await kit.session.submitMessage(message);
-			} catch (error) {
-				if (runtime.activation !== activation) return;
-				if (!isTryLater(error, "session_busy")) {
-					warnSubmissionFailed(error);
-					return;
-				}
-				// The session is running a turn; start when it completes.
-				runtime.pendingKickoff = message;
-				kit.ui.toast({
-					title: "Autoresearch queued",
-					subtitle: "It will start when the current turn finishes.",
-					variant: "info",
-				});
-			}
+			const instructions = `${kickoff} Budget: ${budgetUsed(runtime)}/${runtime.state.maxExperiments} experiments used. Initialize the experiment if needed. Stop at the limit or when the goal is met.`;
+			const message = activationSteer ? `${instructions}\n\nBefore-hook guidance:\n${activationSteer}` : instructions;
+			await submitLoopMessage(runtime, message, true, signal);
 		},
 	});
 
@@ -1075,10 +1158,10 @@ export async function setup(kit: Kit) {
 		id: "init_experiment",
 		label: "Init Experiment",
 		description:
-			"Initialize an autoresearch experiment session. Writes the config header to autoresearch.jsonl.",
+			"Write an experiment config header to autoresearch.jsonl. Does not start or resume an autonomous loop.",
 		promptSnippet: "Initialize autoresearch session: name, metric, unit, direction.",
 		promptGuidelines: [
-			"Call autoresearch__init_experiment exactly once at the start of an autoresearch session before the first autoresearch__run_experiment.",
+			"Initialize before recording results in autoresearch.jsonl. Do not initialize just to time a one-off command.",
 			"If autoresearch.jsonl already exists with a config, do not call autoresearch__init_experiment again unless changing target/metric/workload.",
 		],
 		input: InitParams,
@@ -1109,25 +1192,33 @@ export async function setup(kit: Kit) {
 				bestDirection: state.bestDirection,
 			});
 			fs.appendFileSync(autoresearchJsonlPath(workDir), `${config}\n`);
-			// The skill starts the loop here, but not after the user stopped it.
-			if (!runtime.stoppedByUser) runtime.autoresearchMode = true;
+			runtime.unloggedRuns = 0;
+			runtime.resumeReady = false;
 			updateFooter(kit, runtime);
 			const stoppedNote = runtime.stoppedByUser
 				? "\nAutoresearch is off: the user stopped it. Do not continue the loop; they can resume it with /autoresearch <goal>."
 				: "";
-			const limitNote = state.maxExperiments !== null ? `\nMax iterations: ${state.maxExperiments}` : "";
+			const limitNote = `\nMax iterations: ${state.maxExperiments}`;
 			const workDirNote = workDir !== cwd ? `\nWorking directory: ${workDir}` : "";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `✅ Experiment initialized: "${state.name}"${isReinit ? " (new segment)" : ""}\nMetric: ${state.metricName} (${state.metricUnit || "unitless"}, ${state.bestDirection} is better)${limitNote}${workDirNote}\nConfig written to autoresearch.jsonl.${stoppedNote || " Now run the baseline with autoresearch__run_experiment."}`,
+						text: `✅ Experiment initialized: "${state.name}"${isReinit ? " (new segment)" : ""}\nMetric: ${state.metricName} (${state.metricUnit || "unitless"}, ${state.bestDirection} is better)${limitNote}${workDirNote}\nConfig written to autoresearch.jsonl.${stoppedNote || (runtime.loopTurnId ? " Run the baseline with autoresearch__run_experiment." : " Loop is off. Run only the requested measurements; only the user’s /autoresearch <goal> starts a loop.")}`,
 					},
 				],
 				details: { state: cloneState(state) },
 			};
 		},
 	});
+
+	function cancelledRun(runtime: AutoresearchRuntime, signal: AbortSignal, startedAt: number): never {
+		if (runtime.runningExperiment?.startedAt === startedAt) {
+			runtime.runningExperiment = null;
+			updateFooter(kit, runtime);
+		}
+		throw signal.reason;
+	}
 
 	await kit.tools.register({
 		id: "run_experiment",
@@ -1136,13 +1227,15 @@ export async function setup(kit: Kit) {
 			"Run a timed experiment command, capture output, parse METRIC name=value lines, and run autoresearch.checks.sh when present.",
 		promptSnippet: "Run a timed autoresearch experiment command.",
 		promptGuidelines: [
-			"Use autoresearch__run_experiment instead of bash for benchmark/experiment commands.",
-			"After autoresearch__run_experiment, always call autoresearch__log_experiment.",
-			"If METRIC lines are parsed, use those exact values in autoresearch__log_experiment.",
+			"For a one-off or before/after benchmark, report the requested measurements; no init or log is needed.",
+			"In an authorized autoresearch loop, log the benchmark result using the exact parsed METRIC values.",
 		],
 		input: RunParams,
-		async execute(params, { signal }): Promise<ToolResult> {
+		async execute(params, { signal: requestSignal }): Promise<ToolResult> {
 			const runtime = runtimeForSession();
+			const signal = AbortSignal.any([runtime.activity.signal, requestSignal]);
+			if (runtime.admission) await runtime.admission;
+			signal.throwIfAborted();
 			const state = runtime.state;
 			const cwd = kit.project.cwd;
 			const error = validateWorkDir(cwd);
@@ -1150,14 +1243,11 @@ export async function setup(kit: Kit) {
 				return { content: [{ type: "text", text: `❌ ${error}` }], details: {} as RunDetails };
 			}
 			const workDir = resolveWorkDir(cwd);
-			if (state.maxExperiments !== null) {
-				const segmentCount = currentResults(state.results, state.currentSegment).length;
-				if (segmentCount >= state.maxExperiments) {
-					return {
-						content: [{ type: "text", text: `🛑 Maximum experiments reached (${state.maxExperiments}). Stop the loop or call autoresearch__init_experiment for a new segment.` }],
-						details: {} as RunDetails,
-					};
-				}
+			if (runtime.loopTurnId && (state.name === null || !hasSavedExperiment(workDir))) {
+				return { content: [{ type: "text", text: "Initialize an experiment before running the loop." }], details: {} };
+			}
+			if (budgetUsed(runtime) >= state.maxExperiments) {
+				return { content: [{ type: "text", text: `🛑 Maximum experiments reached (${state.maxExperiments}). Stop the experiment loop.` }], details: {} };
 			}
 
 			if (fs.existsSync(autoresearchScriptPath(workDir)) && !isAutoresearchShCommand(params.command)) {
@@ -1167,6 +1257,11 @@ export async function setup(kit: Kit) {
 				};
 			}
 
+			signal.throwIfAborted();
+			if (runtime.loopTurnId) {
+				runtime.iterationsUsed = budgetUsed(runtime) + 1;
+				runtime.unloggedRuns += 1;
+			}
 			const sessionId = kit.session.id;
 			const startedAt = Date.now();
 			runtime.runningExperiment = { startedAt, command: params.command };
@@ -1183,12 +1278,14 @@ export async function setup(kit: Kit) {
 				timeoutMs: (params.timeout_seconds ?? 600) * 1000,
 				signal,
 				onOutput: (output) => {
+					if (signal.aborted) return;
 					void updateGlimpseDashboard(runtime, sessionId, workDir, {
 						live: { command: params.command, output, startedAt },
 					});
 				},
 			});
 
+			if (signal.aborted) return cancelledRun(runtime, signal, startedAt);
 			const passed = result.exitCode === 0 && !result.timedOut;
 			let checksPass: boolean | null = null;
 			let checksTimedOut = false;
@@ -1200,6 +1297,7 @@ export async function setup(kit: Kit) {
 					timeoutMs: (params.checks_timeout_seconds ?? 300) * 1000,
 					signal,
 				});
+				if (signal.aborted) return cancelledRun(runtime, signal, startedAt);
 				checksPass = checks.exitCode === 0 && !checks.timedOut;
 				checksTimedOut = checks.timedOut;
 				checksOutput = tailText(checks.output, CHECKS_MAX_LINES, EXPERIMENT_MAX_BYTES);
@@ -1222,7 +1320,7 @@ export async function setup(kit: Kit) {
 			if (parsedMetrics) {
 				const secondary = Object.entries(parsedMetrics).filter(([name]) => name !== state.metricName);
 				text += `\n\nParsed metrics: ${Object.entries(parsedMetrics).map(([name, value]) => `${name}=${value}`).join(", ")}`;
-				text += `\nUse these values in autoresearch__log_experiment: metric=${parsedPrimary ?? "?"}, metrics={${secondary.map(([name, value]) => `"${name}": ${value}`).join(", ")}}`;
+				if (runtime.loopTurnId) text += `\nUse these values in autoresearch__log_experiment: metric=${parsedPrimary ?? "?"}, metrics={${secondary.map(([name, value]) => `"${name}": ${value}`).join(", ")}}`;
 			}
 			if (checksPass !== null) {
 				text += checksPass
@@ -1237,7 +1335,7 @@ export async function setup(kit: Kit) {
 				{
 					live: {
 						command: params.command,
-						output: `${result.output}\n[${passed ? "finished" : "failed"} in ${result.durationSeconds.toFixed(1)}s · awaiting autoresearch__log_experiment]`,
+						output: `${result.output}\n[${passed ? "finished" : "failed"} in ${result.durationSeconds.toFixed(1)}s${runtime.loopTurnId ? " · awaiting autoresearch__log_experiment" : ""}]`,
 						startedAt,
 					},
 				},
@@ -1273,19 +1371,29 @@ export async function setup(kit: Kit) {
 			"Record an autoresearch experiment result. Keeps auto-commit; discard/crash/checks_failed auto-revert code changes while preserving autoresearch files.",
 		promptSnippet: "Log autoresearch result and keep/discard/revert as needed.",
 		promptGuidelines: [
-			"Always call autoresearch__log_experiment after autoresearch__run_experiment.",
+			"Use only for an initialized experiment when the user authorized experiment logging and its Git side effects. Do not log one-off timings by default.",
 			"Use keep only when the primary metric improved and checks passed.",
 			"Use discard for worse/unchanged results, crash for benchmark failure, and checks_failed when autoresearch.checks.sh fails.",
 			"Always include asi with at least a hypothesis; on discard/crash include rollback_reason and next_action_hint.",
 		],
 		input: LogParams,
-		async execute(params): Promise<ToolResult> {
+		async execute(params, { signal: requestSignal }): Promise<ToolResult> {
 			const runtime = runtimeForSession();
+			const signal = AbortSignal.any([runtime.activity.signal, requestSignal]);
+			if (runtime.admission) await runtime.admission;
+			signal.throwIfAborted();
 			const state = runtime.state;
 			const cwd = kit.project.cwd;
 			const error = validateWorkDir(cwd);
 			if (error) return { content: [{ type: "text", text: `❌ ${error}` }], details: {} };
 			const workDir = resolveWorkDir(cwd);
+			if (state.name === null || !hasSavedExperiment(workDir)) {
+				return { content: [{ type: "text", text: "Initialize an experiment before logging results." }], details: {} };
+			}
+			if (segmentCount(state) >= state.maxExperiments ||
+				(budgetUsed(runtime) >= state.maxExperiments && runtime.unloggedRuns === 0)) {
+				return { content: [{ type: "text", text: `🛑 Maximum experiments reached (${state.maxExperiments}). Stop the experiment loop.` }], details: {} };
+			}
 			const secondaryMetrics = params.metrics ?? {};
 
 			if (params.status === "keep" && runtime.lastRunChecks && !runtime.lastRunChecks.pass) {
@@ -1320,8 +1428,39 @@ export async function setup(kit: Kit) {
 				asi: params.asi && Object.keys(params.asi).length > 0 ? params.asi : undefined,
 			};
 
+			signal.throwIfAborted();
+			if (runtime.unloggedRuns > 0) runtime.unloggedRuns -= 1;
+			else if (runtime.loopTurnId) runtime.iterationsUsed = budgetUsed(runtime) + 1;
+			let gitText = "";
+			if (params.status === "keep") {
+				const resultData = JSON.stringify({ status: params.status, [state.metricName || "metric"]: params.metric, ...secondaryMetrics });
+				const commitMsg = `${params.description}\n\nResult: ${resultData}`;
+				const add = await exec("git", ["add", "-A"], workDir, undefined, signal);
+				signal.throwIfAborted();
+				if (add.exitCode !== 0) {
+					gitText += `\n⚠️ git add failed: ${tailText(add.output, 8, 1000)}`;
+				} else {
+					const diff = await exec("git", ["diff", "--cached", "--quiet"], workDir, undefined, signal);
+					signal.throwIfAborted();
+					if (diff.exitCode === 0) {
+						gitText += "\nGit: nothing to commit";
+					} else {
+						const commit = await exec("git", ["commit", "-m", commitMsg], workDir, undefined, signal);
+						signal.throwIfAborted();
+						if (commit.exitCode === 0) {
+							gitText += `\nGit: committed — ${(commit.output.trim().split("\n")[0] ?? "").trim()}`;
+							const sha = await exec("git", ["rev-parse", "--short=7", "HEAD"], workDir, 5000, signal);
+							signal.throwIfAborted();
+							const newSha = sha.output.trim();
+							if (sha.exitCode === 0 && newSha) experiment.commit = newSha.slice(0, 7);
+						} else {
+							gitText += `\n⚠️ git commit failed: ${tailText(commit.output, 8, 1000)}`;
+						}
+					}
+				}
+			}
+
 			state.results.push(experiment);
-			runtime.experimentsThisSession += 1;
 			for (const name of Object.keys(secondaryMetrics)) {
 				if (!state.secondaryMetrics.some((metric) => metric.name === name)) {
 					state.secondaryMetrics.push({ name, unit: inferMetricUnit(name) });
@@ -1331,40 +1470,18 @@ export async function setup(kit: Kit) {
 			state.confidence = computeConfidence(state.results, state.currentSegment, state.bestDirection);
 			experiment.confidence = state.confidence;
 
-			const segmentCount = currentResults(state.results, state.currentSegment).length;
+			const count = segmentCount(state);
 			let text = `Logged #${state.results.length}: ${experiment.status} — ${experiment.description}`;
 			if (state.bestMetric !== null) {
 				text += `\nBaseline ${state.metricName}: ${formatNum(state.bestMetric, state.metricUnit)}`;
-				if (segmentCount > 1 && params.metric > 0) {
+				if (count > 1 && params.metric > 0) {
 					const pct = ((params.metric - state.bestMetric) / state.bestMetric) * 100;
 					text += ` | this: ${formatNum(params.metric, state.metricUnit)} (${pct > 0 ? "+" : ""}${pct.toFixed(1)}%)`;
 				}
 			}
 			if (state.confidence !== null) text += `\nConfidence: ${state.confidence.toFixed(1)}× noise floor`;
 
-			if (params.status === "keep") {
-				const resultData = JSON.stringify({ status: params.status, [state.metricName || "metric"]: params.metric, ...secondaryMetrics });
-				const commitMsg = `${params.description}\n\nResult: ${resultData}`;
-				const add = await exec("git", ["add", "-A"], workDir);
-				if (add.exitCode !== 0) {
-					text += `\n⚠️ git add failed: ${tailText(add.output, 8, 1000)}`;
-				} else {
-					const diff = await exec("git", ["diff", "--cached", "--quiet"], workDir);
-					if (diff.exitCode === 0) {
-						text += "\nGit: nothing to commit";
-					} else {
-						const commit = await exec("git", ["commit", "-m", commitMsg], workDir);
-						if (commit.exitCode === 0) {
-							text += `\nGit: committed — ${(commit.output.trim().split("\n")[0] ?? "").trim()}`;
-							const sha = await exec("git", ["rev-parse", "--short=7", "HEAD"], workDir, 5000);
-							const newSha = sha.output.trim();
-							if (sha.exitCode === 0 && newSha) experiment.commit = newSha.slice(0, 7);
-						} else {
-							text += `\n⚠️ git commit failed: ${tailText(commit.output, 8, 1000)}`;
-						}
-					}
-				}
-			}
+			text += gitText;
 
 			const jsonlEntry: Record<string, unknown> = { run: state.results.length, ...experiment };
 			if (!experiment.asi) delete jsonlEntry.asi;
@@ -1372,7 +1489,8 @@ export async function setup(kit: Kit) {
 
 			if (params.status !== "keep") {
 				const revertScript = "git checkout -- . ':(exclude,glob)**/autoresearch.*' ':(exclude,glob)**/autoresearch.*/**' && git clean -fd -e 'autoresearch.*' -e '**/autoresearch.*/**' 2>/dev/null";
-				const revert = await exec("bash", ["-c", revertScript], workDir);
+				const revert = await exec("bash", ["-c", revertScript], workDir, undefined, signal);
+				signal.throwIfAborted();
 				text += revert.exitCode === 0
 					? `\nGit: reverted changes (${params.status}); autoresearch files preserved`
 					: `\n⚠️ git revert failed: ${tailText(revert.output, 8, 1000)}`;
@@ -1383,21 +1501,24 @@ export async function setup(kit: Kit) {
 				cwd: workDir,
 				run_entry: jsonlEntry,
 				session: buildSessionSnapshot(state),
-			});
+			}, signal);
+			signal.throwIfAborted();
 			if (afterSteer) text += `\n\nAfter-hook guidance:\n${afterSteer}`;
 
-			const limitReached = state.maxExperiments !== null && segmentCount >= state.maxExperiments;
+			const limitReached = budgetUsed(runtime) >= state.maxExperiments;
 			if (limitReached) {
 				text += `\n\n🛑 Maximum experiments reached (${state.maxExperiments}). STOP the experiment loop now.`;
-				runtime.autoresearchMode = false;
-			} else if (runtime.autoresearchMode) {
+				if (runtime.loopTurnId) pauseLoop(runtime);
+			} else if (runtime.loopTurnId) {
 				const beforeSteer = await runHook({
 					event: "before",
 					cwd: workDir,
 					next_run: state.results.length + 1,
 					last_run: jsonlEntry,
 					session: buildSessionSnapshot(state),
-				});
+				}, signal);
+				signal.throwIfAborted();
+				runtime.resumeReady = true;
 				if (beforeSteer) text += `\n\nBefore-hook guidance for next iteration:\n${beforeSteer}`;
 			}
 
@@ -1420,27 +1541,30 @@ export async function setup(kit: Kit) {
 		},
 	});
 
-	// The working directory or session changed: reload persisted state.
+	// Load the data on startup, never the loop permission. A rename preserves
+	// the current runtime; a different work directory starts disarmed.
+	reconstructRuntime(runtimeForSession(), kit.project.cwd);
 	for (const event of ["project.changed", "session.changed"] as const) {
-		kit.on(event, () => {
-			const runtime = runtimeForSession(kit.session.id);
-			reconstructRuntime(runtime, kit.project.cwd);
-		});
+		kit.on(event, () => { runtimeForSession(); });
 	}
 
-	kit.on("turn.completed", (event) => {
-		const runtime = runtimeForSession(kit.session.id);
-		runtime.runningExperiment = null;
-		updateFooter(kit, runtime);
-		if (runtime.pendingKickoff || runtime.experimentsThisSession > 0) continueLoop(runtime, event.turn.id);
+	kit.on("turn.started", async (event) => {
+		if (event.sessionId !== kit.session.id) return;
+		const runtime = runtimeForSession();
+		const signal = runtime.activity.signal;
+		if (runtime.admission) await runtime.admission;
+		if (!signal.aborted && runtime.loopTurnId && runtime.loopTurnId !== event.turnId) {
+			pauseLoop(runtime);
+			updateFooter(kit, runtime);
+		}
 	});
 
-	return () => {
-		for (const runtime of runtimes.values()) {
-			void glimpseClose(runtime.glimpse, kit.project.cwd);
-		}
-		// Kit removes the plugin's footer item when it stops.
-	};
+	kit.on("turn.completed", (event) => {
+		if (event.sessionId !== kit.session.id) return;
+		return continueLoop(runtimeForSession(), event.turn.id);
+	});
+
+	return async () => { await Promise.allSettled([...retiring, retireRuntime(runtime, workDir)]); };
 }
 
 if (import.meta.main) runPlugin(setup);

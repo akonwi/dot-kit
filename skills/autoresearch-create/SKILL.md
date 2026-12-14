@@ -1,11 +1,11 @@
 ---
 name: autoresearch-create
-description: Set up and run an autonomous experiment loop for any optimization target. Gathers what to optimize, then starts the loop immediately. Use when asked to "run autoresearch", "optimize X in a loop", "set up autoresearch for X", or "start experiments".
+description: Set up a bounded autonomous optimization loop. Use when the user explicitly asks to run autoresearch or optimize something in a loop. Do not use for a one-off benchmark or before/after comparison.
 ---
 
 # Autoresearch
 
-Autonomous experiment loop: try ideas, keep what works, discard what doesn't, never stop.
+Try ideas, keep what works, and stop at the goal or iteration limit. Only the user’s `/autoresearch <goal>` command starts the loop. If the user requests a loop in chat without running the command, direct them to it; loading this skill or initializing a log is not authorization to start.
 
 ## Tools
 
@@ -19,7 +19,7 @@ Autonomous experiment loop: try ideas, keep what works, discard what doesn't, ne
 2. `git checkout -b autoresearch/<goal>-<date>`
 3. Read the source files. Understand the workload deeply before writing anything.
 4. Write `autoresearch.md` and `autoresearch.sh` (see below). Commit both.
-5. `init_experiment` → run baseline → `log_experiment` → start looping immediately.
+5. Once started by `/autoresearch <goal>`, initialize if needed, run the baseline, and log it. Continue only while the goal is unmet and the budget remains.
 
 ### `autoresearch.md`
 
@@ -85,7 +85,7 @@ Use `log_experiment`'s `asi` parameter to annotate each run with **whatever woul
 
 JSON config file that lives in the Kit session working directory. Supported fields:
 
-- **`maxIterations`** (number) — maximum experiments before auto-stopping.
+- **`maxIterations`** (positive integer; default 10) — maximum experiments before auto-stopping. The baseline, crashes, and unlogged execution attempts count; reinitializing does not refill a running loop’s budget.
 - **`workingDir`** (string) — override the directory for all autoresearch operations: file I/O (`autoresearch.jsonl`, `autoresearch.md`, `autoresearch.sh`, `autoresearch.checks.sh`, `autoresearch.ideas.md`), command execution, and git operations. Supports absolute paths or relative paths resolved against the Kit session cwd. The config file itself always stays in the Kit session cwd. Fails if the directory doesn't exist.
 
 ```json
@@ -120,7 +120,7 @@ pnpm typecheck 2>&1 | grep -i error || true
 
 ## Loop Rules
 
-**LOOP FOREVER.** Never ask "should I continue?" — the user expects autonomous work.
+Stop and summarize when the goal is met, there are no promising experiments left, or the budget is exhausted. Do not start a new segment to bypass the limit. Respect `/autoresearch off` and any instruction to stop immediately.
 
 - **Primary metric is king.** Improved → `keep`. Worse/equal → `discard`. Secondary metrics rarely affect this.
 - **Annotate every run with `asi`.** Record what you learned — not what you did. What would help the next iteration or a fresh agent resuming this session?
@@ -129,16 +129,14 @@ pnpm typecheck 2>&1 | grep -i error || true
 - **Don't thrash.** Repeatedly reverting the same idea? Try something structurally different.
 - **Crashes:** fix if trivial, otherwise log and move on. Don't over-invest.
 - **Think longer when stuck.** Re-read source files, study the profiling data, reason about what the CPU is actually doing. The best ideas come from deep understanding, not from trying random variations.
-- **Resuming:** if `autoresearch.md` exists, read it + git log, continue looping.
-
-**NEVER STOP.** The user may be away for hours. Keep going until interrupted.
+- **Resuming:** read `autoresearch.md` and the Git log when the user starts the loop again. Saved files are context, not permission.
 
 ## Ideas Backlog
 
 When you discover complex but promising optimizations that you won't pursue right now, **append them as bullets to `autoresearch.ideas.md`**. Don't let good ideas get lost.
 
-On resume (context limit, crash), check `autoresearch.ideas.md` — prune stale/tried entries, experiment with the rest. When all paths are exhausted, delete the file and write a final summary.
+When the user explicitly restarts the loop, check `autoresearch.ideas.md` — prune stale/tried entries, experiment with the rest. When all paths are exhausted, delete the file and write a final summary.
 
 ## User Messages During Experiments
 
-If the user sends a message while an experiment is running, finish the current `run_experiment` + `log_experiment` cycle first, then incorporate their feedback in the next iteration. Don't abandon a running experiment.
+If the user asks you to stop, stop. Otherwise, incorporate feedback before starting another iteration.
