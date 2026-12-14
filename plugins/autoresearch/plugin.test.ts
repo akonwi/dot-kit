@@ -392,3 +392,19 @@ test("a new user turn disarms an old loop if its completion was omitted", async 
   await completeTurn("user-turn");
   expect(resumes()).toBe(0);
 });
+
+test.each([false, true])("a saved result counts after reinit before the first resumed run (queued: %s)", async (queued) => {
+  writeFileSync(path.join(cwd, "autoresearch.config.json"), '{"maxIterations": 1}');
+  await init();
+  if (!queued) await logResult();
+  busy = queued;
+  await kit.runCommand("autoresearch", "make it faster");
+  if (queued) {
+    await logResult();
+    busy = false;
+    await completeTurn("original-user-turn");
+  }
+  await init();
+  expect(text(await kit.callTool("run_experiment", { command: "echo extra-run" }))).toContain("Maximum experiments reached (1)");
+  expect(kit.messages[0]?.text).toContain("1/1 experiments");
+});

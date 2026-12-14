@@ -1020,9 +1020,11 @@ export async function setup(kit: Kit) {
 		completedTurnId?: string,
 	): Promise<void> {
 		const idempotencyKey = completedTurnId && `autoresearch-${kickoff ? "kickoff" : "resume"}-${completedTurnId}`;
-		const admission = kit.session.submitMessage(message, { idempotencyKey, signal }).then(
+		const kickoffBudget = `Budget: ${budgetUsed(runtime)}/${runtime.state.maxExperiments} experiments used. Initialize the experiment if needed. Stop at the limit or when the goal is met.`;
+		const admission = kit.session.submitMessage(kickoff ? `${message}\n\n${kickoffBudget}` : message, { idempotencyKey, signal }).then(
 			({ turnId }) => {
 				if (signal.aborted) return;
+				if (kickoff) runtime.iterationsUsed = budgetUsed(runtime);
 				runtime.pendingKickoff = null;
 				runtime.loopTurnId = turnId;
 				updateFooter(kit, runtime);
@@ -1148,8 +1150,7 @@ export async function setup(kit: Kit) {
 			if (runtime.state.results.length > 0) {
 				void updateGlimpseDashboard(runtime, kit.session.id, workDir, {}, { force: true });
 			}
-			const instructions = `${kickoff} Budget: ${budgetUsed(runtime)}/${runtime.state.maxExperiments} experiments used. Initialize the experiment if needed. Stop at the limit or when the goal is met.`;
-			const message = activationSteer ? `${instructions}\n\nBefore-hook guidance:\n${activationSteer}` : instructions;
+			const message = activationSteer ? `${kickoff}\n\nBefore-hook guidance:\n${activationSteer}` : kickoff;
 			await submitLoopMessage(runtime, message, true, signal);
 		},
 	});
