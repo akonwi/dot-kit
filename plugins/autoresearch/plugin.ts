@@ -1020,11 +1020,12 @@ export async function setup(kit: Kit) {
 		completedTurnId?: string,
 	): Promise<void> {
 		const idempotencyKey = completedTurnId && `autoresearch-${kickoff ? "kickoff" : "resume"}-${completedTurnId}`;
-		const kickoffBudget = `Budget: ${budgetUsed(runtime)}/${runtime.state.maxExperiments} experiments used. Initialize the experiment if needed. Stop at the limit or when the goal is met.`;
+		const usedAtSubmission = budgetUsed(runtime);
+		const kickoffBudget = `Budget: ${usedAtSubmission}/${runtime.state.maxExperiments} experiments used. Initialize the experiment if needed. Stop at the limit or when the goal is met.`;
 		const admission = kit.session.submitMessage(kickoff ? `${message}\n\n${kickoffBudget}` : message, { idempotencyKey, signal }).then(
 			({ turnId }) => {
 				if (signal.aborted) return;
-				if (kickoff) runtime.iterationsUsed = budgetUsed(runtime);
+				if (kickoff) runtime.iterationsUsed = Math.max(usedAtSubmission, budgetUsed(runtime));
 				runtime.pendingKickoff = null;
 				runtime.loopTurnId = turnId;
 				updateFooter(kit, runtime);

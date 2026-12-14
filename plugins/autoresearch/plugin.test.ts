@@ -13,18 +13,21 @@ let cwd = "";
 let kit: TestKit;
 let busy = false;
 let stopped = false;
+let waitForAdmission: (() => Promise<void>) | undefined;
 
 beforeEach(async () => {
   cwd = realpathSync(mkdtempSync(path.join(tmpdir(), "autoresearch-test-")));
   busy = false;
   stopped = false;
+  waitForAdmission = undefined;
   kit = await startTestPlugin(setup, {
     pluginId: "autoresearch",
     project: { cwd, git: null },
-    respond: (method) => {
+    respond: async (method) => {
       if (method === "kit/session/submit-message" && busy) {
         throw new KitError(ErrorCode.TryLater, "Session is busy", { reason: "session_busy" });
       }
+      if (method === "kit/session/submit-message") await waitForAdmission?.();
       return undefined;
     },
   });
@@ -407,4 +410,26 @@ test.each([false, true])("a saved result counts after reinit before the first re
   await init();
   expect(text(await kit.callTool("run_experiment", { command: "echo extra-run" }))).toContain("Maximum experiments reached (1)");
   expect(kit.messages[0]?.text).toContain("1/1 experiments");
+});
+
+test("reinit during kickoff admission preserves the budget promised in the kickoff", async () => {
+  writeFileSync(path.join(cwd, "autoresearch.config.json"), '{"maxIterations": 1}');
+  await init();
+  await logResult();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  waitForAdmission = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  const kickoff = kit.runCommand("autoresearch", "make it faster");
+  try {
+    await entered.promise;
+    await init();
+  } finally {
+    release.resolve();
+    await kickoff;
+  }
+  expect(kit.messages[0]?.text).toContain("1/1 experiments");
+  expect(text(await kit.callTool("run_experiment", { command: "echo extra-run" }))).toContain("Maximum experiments reached (1)");
 });
