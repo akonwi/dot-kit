@@ -1,6 +1,5 @@
 # Paths are relative to both this repository and ~/.kit.
 agents/ard-expert.md
-agents/brain.md
 agents/code-reviewer.md
 agents/designer.md
 agents/user-tester.md
