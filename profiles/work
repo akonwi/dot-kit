@@ -1,5 +1,6 @@
 agents/product-manager.md
 plugins/gdrive
+plugins/linear-notifications
 prompts/meeting-sync.md
 skills/dd-logs
 skills/dd-monitors
