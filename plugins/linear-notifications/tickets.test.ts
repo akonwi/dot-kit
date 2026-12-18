@@ -57,10 +57,11 @@ describe("parseActivity", () => {
   test("describes each kind with who and a link, grouped by ticket, without comment text", () => {
     const other = { id: "issue-2", identifier: "CCA-2", url: "https://linear.app/acme/issue/CCA-2/other" };
     const items = parseActivity(issue).reverse();
-    const entries = [...items.slice(0, 2).map((item) => ({ ticket: ISSUE, item })), { ticket: other, item: items[2] }];
+    const ticket = { ...ISSUE, label: ISSUE.identifier };
+    const entries = [...items.slice(0, 2).map((item) => ({ target: ticket, item })), { target: { ...other, label: other.identifier }, item: items[2] }];
     expect(activityMessage(entries)).toBe(
       [
-        "New activity from others on Linear tickets this session watches:",
+        "New activity from others on Linear tickets and documents this session watches:",
         "",
         `CCA-1 (${ISSUE.url}):`,
         "- GitHub changed the status from In Progress to In Review",
@@ -69,7 +70,7 @@ describe("parseActivity", () => {
         `CCA-2 (${other.url}):`,
         `- GitHub commented: ${ISSUE.url}#comment-c3`,
         "",
-        "Fetch the details you need, such as a comment's text, with the Linear tools, and decide whether it changes the work.",
+        "Fetch the details you need, such as a comment's text or a document's changes, with the Linear tools, and decide whether it changes the work.",
       ].join("\n"),
     );
   });
@@ -143,11 +144,20 @@ describe("ticket subscriptions", () => {
         tickets: {
           type: "array",
           items: { type: "string", pattern: "^[A-Za-z][A-Za-z0-9]{0,9}-[0-9]{1,9}$", description: "A ticket identifier, such as CCA-2527" },
-          minItems: 1,
+          maxItems: 10,
+        },
+        documents: {
+          type: "array",
+          items: {
+            type: "string",
+            pattern: "^(https://linear\\.app/\\S+|[A-Za-z0-9-]{6,64})$",
+            maxLength: 2048,
+            description: "A document's URL, or the ID at the end of it",
+          },
           maxItems: 10,
         },
       },
-      required: ["tickets"],
+      required: [],
       additionalProperties: false,
     });
     await kit.shutdown();

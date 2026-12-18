@@ -111,73 +111,216 @@ export async function findTicket(
   return { kind: "ok", ticket: ticket(result.data.issue) };
 }
 
-/** Something another actor did on a ticket. */
+/** A Linear document a session watches. */
+export interface LinearDocument {
+  id: string;
+  slugId: string;
+  /** The document's content ID, which its edit history is kept under. */
+  contentId: string;
+  title: string;
+  url: string;
+}
+
+/** The shape of a document reference: its URL, or the ID at the end of it. */
+export const DOCUMENT_REFERENCE = "^(https://linear\\.app/\\S+|[A-Za-z0-9-]{6,64})$";
+
+/** The ID Linear looks a document up by, from its URL or its ID, or null. */
+export function documentKey(reference: string): string | null {
+  const value = reference.trim();
+  const url = value.match(/^https:\/\/linear\.app\/[^/\s]+\/document\/([^/?#\s]+)/);
+  if (url) {
+    const slug = url[1].split("-").pop() ?? "";
+    return /^[A-Za-z0-9]{6,64}$/.test(slug) ? slug.toLowerCase() : null;
+  }
+  return /^[A-Za-z0-9-]{6,64}$/.test(value) ? value.toLowerCase() : null;
+}
+
+function cleanTitle(value: unknown): string {
+  const text = typeof value === "string" ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim() : "";
+  return text.length > 120 ? text.slice(0, 119) + "…" : text || "Untitled";
+}
+
+/** Finds a document by its URL key or ID, or null when it doesn't exist or the key can't see it. */
+export async function findDocument(
+  apiKey: string,
+  fetcher: Fetcher,
+  key: string,
+  signal?: AbortSignal,
+): Promise<{ kind: "ok"; document: LinearDocument | null } | Exclude<GraphQLResult, { kind: "ok" }>> {
+  const result = await graphql(
+    apiKey,
+    fetcher,
+    "query LinearFindDocument($id: String!) { document(id: $id) { id slugId documentContentId title url } }",
+    { id: key },
+    signal,
+  );
+  if (result.kind === "error" && result.paths?.includes("document")) return { kind: "ok", document: null };
+  if (result.kind !== "ok") return result;
+  const value = result.data.document;
+  if (typeof value?.id !== "string" || typeof value?.slugId !== "string" || typeof value?.documentContentId !== "string" || !isLinearURL(value?.url)) {
+    return { kind: "ok", document: null };
+  }
+  return { kind: "ok", document: { id: value.id, slugId: value.slugId, contentId: value.documentContentId, title: cleanTitle(value.title), url: value.url } };
+}
+
+/** Something another actor did on a ticket or document. */
 export interface Activity {
   id: string;
-  kind: "comment" | "status" | "assignee";
+  kind: "comment" | "status" | "assignee" | "edit" | "resolved";
   createdAt: string;
   actor: string;
   url: string;
   from?: string | null;
   to?: string | null;
   toMe?: boolean;
+  /** A comment that replies to another. */
+  reply?: boolean;
 }
 
-/** Recent activity per issue ID, newest first. */
+/** Recent activity per issue or document ID, newest first. */
 export type ActivityByIssue = Record<string, Activity[]>;
+
+/** What to fetch activity for. */
+export interface Targets {
+  issues: string[];
+  documents: { id: string; contentId: string }[];
+}
 
 const COMMENTS = 20;
 const HISTORY = 30;
+const DOCUMENT_COMMENTS = 50;
+/** Document comments and edits this recent are fetched. */
+const DOCUMENT_WINDOW_MS = 3 * 24 * 60 * 60_000;
 
 /**
- * Fetches recent comments and status and assignee changes on issueIDs in one
- * request, leaving out what the API key's own user did. Asks for who did what
- * and links, never comment bodies.
+ * Fetches recent activity on targets in one request, leaving out what the API
+ * key's own user did: comments and status and assignee changes on issues, and
+ * comments, resolved threads, and edits on documents. Asks for who did what
+ * and links, never comment bodies or document content.
  */
 export async function fetchActivity(
   apiKey: string,
   fetcher: Fetcher,
-  issueIDs: string[],
+  targets: Targets,
   signal?: AbortSignal,
+  now: number = Date.now(),
 ): Promise<{ kind: "ok"; activity: ActivityByIssue; missing: string[] } | Exclude<GraphQLResult, { kind: "ok" }>> {
-  const first = await fetchActivityOnce(apiKey, fetcher, issueIDs, signal);
+  const first = await fetchActivityOnce(apiKey, fetcher, targets, signal, now);
   if (first.kind !== "error" || !first.paths?.length) return first.kind === "ok" ? { ...first, missing: [] } : first;
-  // A deleted or inaccessible issue fails the whole request; leave it out.
-  const missing = issueIDs.filter((_, index) => first.paths!.includes(`i${index}`));
+  // A deleted or inaccessible issue or document fails the whole request; leave it out.
+  const missing = [
+    ...targets.issues.filter((_, index) => first.paths!.includes(`i${index}`)),
+    ...targets.documents.filter((_, index) => first.paths!.includes(`d${index}`) || first.paths!.includes(`h${index}`)).map((doc) => doc.id),
+  ];
   if (missing.length === 0) return first;
-  const rest = issueIDs.filter((id) => !missing.includes(id));
-  const second = await fetchActivityOnce(apiKey, fetcher, rest, signal);
+  const rest = { issues: targets.issues.filter((id) => !missing.includes(id)), documents: targets.documents.filter((doc) => !missing.includes(doc.id)) };
+  const second = await fetchActivityOnce(apiKey, fetcher, rest, signal, now);
   return second.kind === "ok" ? { ...second, missing } : second;
 }
 
 async function fetchActivityOnce(
   apiKey: string,
   fetcher: Fetcher,
-  issueIDs: string[],
-  signal?: AbortSignal,
+  targets: Targets,
+  signal: AbortSignal | undefined,
+  now: number,
 ): Promise<{ kind: "ok"; activity: ActivityByIssue } | Exclude<GraphQLResult, { kind: "ok" }>> {
-  if (issueIDs.length === 0) return { kind: "ok", activity: {} };
+  const { issues, documents } = targets;
+  if (issues.length === 0 && documents.length === 0) return { kind: "ok", activity: {} };
   const actor = "actor { displayName isMe } botActor { name userDisplayName }";
-  const parts = issueIDs.map(
+  const author = "user { displayName isMe } botActor { name userDisplayName } externalUser { name }";
+  const parts = issues.map(
     (_, index) => `i${index}: issue(id: $i${index}) {
     id url
-    comments(first: ${COMMENTS}) { nodes { id createdAt url user { displayName isMe } botActor { name userDisplayName } externalUser { name } } }
+    comments(first: ${COMMENTS}) { nodes { id createdAt url ${author} } }
     history(first: ${HISTORY}) { nodes { id createdAt ${actor} fromStateId toStateId fromState { name } toState { name }
       fromAssigneeId toAssigneeId fromAssignee { displayName } toAssignee { displayName isMe } } }
   }`,
   );
-  const query = `query LinearTicketActivity(${issueIDs.map((_, index) => `$i${index}: String!`).join(", ")}) {
-  ${parts.join("\n  ")}
+  documents.forEach((_, index) => {
+    parts.push(`d${index}: document(id: $d${index}) {
+    id url
+    comments(first: ${DOCUMENT_COMMENTS}, filter: { updatedAt: { gt: $since } }) { nodes { id createdAt url parent { id } ${author}
+      resolvedAt resolvingUser { displayName isMe } } }
+  }`);
+    parts.push(`h${index}: documentContentHistory(id: $h${index}) { history { id createdAt actorIds } }`);
+  });
+  const declarations = [
+    ...issues.map((_, index) => `$i${index}: String!`),
+    ...documents.flatMap((_, index) => [`$d${index}: String!`, `$h${index}: String!`]),
+    ...(documents.length > 0 ? ["$since: DateTimeOrDuration!"] : []),
+  ];
+  const query = `query LinearTicketActivity(${declarations.join(", ")}) {
+  ${documents.length > 0 ? "viewer { id }\n  " : ""}${parts.join("\n  ")}
 }`;
-  const variables = Object.fromEntries(issueIDs.map((id, index) => [`i${index}`, id]));
+  const since = new Date(now - DOCUMENT_WINDOW_MS).toISOString();
+  const variables: Record<string, string> = Object.fromEntries(issues.map((id, index) => [`i${index}`, id]));
+  documents.forEach((doc, index) => {
+    variables[`d${index}`] = doc.id;
+    variables[`h${index}`] = doc.contentId;
+  });
+  if (documents.length > 0) variables.since = since;
   const result = await graphql(apiKey, fetcher, query, variables, signal);
   if (result.kind !== "ok") return result;
   const activity: ActivityByIssue = {};
-  issueIDs.forEach((id, index) => {
+  issues.forEach((id, index) => {
     const issue = result.data[`i${index}`];
     if (issue && isLinearURL(issue.url)) activity[id] = parseActivity(issue);
   });
+  if (documents.length > 0) {
+    const me: unknown = result.data.viewer?.id;
+    const edits = documents.map((_, index) =>
+      ((result.data[`h${index}`]?.history ?? []) as any[]).filter(
+        (entry) => typeof entry?.createdAt === "string" && entry.createdAt > since && Array.isArray(entry.actorIds) && entry.actorIds.some((id: unknown) => id !== me),
+      ),
+    );
+    const others = [...new Set(edits.flat().flatMap((entry) => entry.actorIds.filter((id: unknown) => typeof id === "string" && id !== me)))];
+    const names = await userNames(apiKey, fetcher, others as string[], signal);
+    documents.forEach((doc, index) => {
+      const value = result.data[`d${index}`];
+      if (value && isLinearURL(value.url)) activity[doc.id] = parseDocumentActivity(value, edits[index], me, names);
+    });
+  }
   return { kind: "ok", activity };
+}
+
+/** Display names of users, or an empty map when they can't be fetched. */
+async function userNames(apiKey: string, fetcher: Fetcher, ids: string[], signal?: AbortSignal): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  if (ids.length === 0) return names;
+  const result = await graphql(apiKey, fetcher, "query LinearUserNames($ids: [ID!]) { users(filter: { id: { in: $ids } }) { nodes { id displayName } } }", { ids: ids.slice(0, 50) }, signal);
+  if (result.kind === "ok") {
+    for (const user of result.data.users?.nodes ?? []) if (typeof user?.id === "string" && typeof user?.displayName === "string") names.set(user.id, user.displayName);
+  }
+  return names;
+}
+
+/** Activity on a document by anyone but the key's user (me), newest first. */
+export function parseDocumentActivity(document: any, edits: any[], me: unknown, names: Map<string, string>): Activity[] {
+  const result: Activity[] = [];
+  for (const comment of document.comments?.nodes ?? []) {
+    if (typeof comment?.id !== "string") continue;
+    const url = isLinearURL(comment.url) ? comment.url : document.url;
+    if (!comment.user?.isMe && typeof comment.createdAt === "string") {
+      result.push({
+        id: `comment:${comment.id}`,
+        kind: "comment",
+        createdAt: comment.createdAt,
+        actor: comment.user?.displayName ?? botName(comment.botActor) ?? comment.externalUser?.name ?? "Someone",
+        url,
+        reply: comment.parent != null,
+      });
+    }
+    if (typeof comment.resolvedAt === "string" && !comment.resolvingUser?.isMe) {
+      result.push({ id: `resolved:${comment.id}`, kind: "resolved", createdAt: comment.resolvedAt, actor: comment.resolvingUser?.displayName ?? "Someone", url });
+    }
+  }
+  for (const entry of edits) {
+    if (typeof entry?.id !== "string") continue;
+    const actors = [...new Set((entry.actorIds as unknown[]).filter((id): id is string => typeof id === "string" && id !== me).map((id) => names.get(id) ?? "Someone"))];
+    result.push({ id: `edit:${entry.id}`, kind: "edit", createdAt: entry.createdAt, actor: actors.join(", "), url: document.url });
+  }
+  return result.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 function botName(bot: any): string | null {

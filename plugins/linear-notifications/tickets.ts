@@ -1,11 +1,13 @@
-// Lets a session subscribe to Linear tickets with tools, and starts a turn when
-// someone else comments on one, changes its status, or changes its assignee.
+// Lets a session subscribe to Linear tickets and documents with tools, and
+// starts a turn when someone else acts on one: comments on, changes the
+// status or assignee of a ticket; comments on, resolves a comment thread on,
+// or edits a document.
 //
 // Each session's subscriptions, and what it has been told, live in
 // .state/sessions/<session>.json and survive reloads. Every live instance
 // records its subscriptions under .state/watch; whichever instance holds the
 // lease fetches activity for all of them in one request and writes it to
-// .state/tickets.json. Each instance then delivers what its own session
+// .state/activity.json. Each instance then delivers what its own session
 // hasn't seen.
 
 import { createHash } from "node:crypto";
@@ -13,15 +15,27 @@ import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isTryLater, t, type FooterSegment, type Kit } from "./kit-plugin.ts";
 import { acquireLease, readJSON, removeFile, writeJSON } from "./cache.ts";
-import { fetchActivity, findTicket, IDENTIFIER, type Activity, type ActivityByIssue, type Fetcher, type Ticket } from "./linear.ts";
+import {
+  DOCUMENT_REFERENCE,
+  documentKey,
+  fetchActivity,
+  findDocument,
+  findTicket,
+  IDENTIFIER,
+  type Activity,
+  type ActivityByIssue,
+  type Fetcher,
+  type LinearDocument,
+  type Ticket,
+} from "./linear.ts";
 
 const MINUTE = 60_000;
 export const TICKET_INTERVAL_MS = 2 * MINUTE;
 const WATCH_TTL_MS = 3 * MINUTE;
-/** Tickets one session may watch. */
-export const MAX_SESSION_TICKETS = 10;
-/** Tickets fetched in one request across all sessions. */
-const MAX_TICKETS = 25;
+/** Tickets and documents one session may watch, together. */
+export const MAX_SUBSCRIPTIONS = 10;
+/** Tickets and documents fetched in one request across all sessions. */
+const MAX_TARGETS = 25;
 const MAX_BACKOFF_MS = 30 * MINUTE;
 const KEEP_DELIVERED = 500;
 const SESSION_FILE_TTL_MS = 30 * 24 * 60 * MINUTE;
@@ -29,12 +43,13 @@ const ITEM = "ticket";
 
 interface WatchFile {
   ticketIds: string[];
+  documents?: { id: string; contentId: string }[];
   heartbeatAt: number;
 }
 
-interface TicketsFile {
+interface ActivityFile {
   activity: ActivityByIssue;
-  /** Watched issues Linear no longer returns. */
+  /** Watched tickets and documents Linear no longer returns. */
   missing: string[];
   lastAttemptAt: number | null;
   nextAttemptAt: number;
@@ -47,11 +62,26 @@ export interface Subscription extends Ticket {
   cursor: string;
 }
 
+/** A document a session watches, and where its new activity starts. */
+export interface DocumentSubscription extends LinearDocument {
+  cursor: string;
+}
+
 /** A session's subscriptions and what it has been told. */
 export interface SessionFile {
   version: 2;
   tickets: Subscription[];
+  documents?: DocumentSubscription[];
   delivered: string[];
+}
+
+/** Something a session watches, as messages name it. */
+export interface Target {
+  id: string;
+  label: string;
+  url: string;
+  cursor: string;
+  kind: "ticket" | "document";
 }
 
 export interface TicketOptions {
@@ -63,12 +93,19 @@ export interface TicketOptions {
   log: (message: string) => void;
 }
 
+function targets(session: SessionFile): Target[] {
+  return [
+    ...session.tickets.map((ticket) => ({ id: ticket.id, label: ticket.identifier, url: ticket.url, cursor: ticket.cursor, kind: "ticket" as const })),
+    ...(session.documents ?? []).map((doc) => ({ id: doc.id, label: `Document "${doc.title}"`, url: doc.url, cursor: doc.cursor, kind: "document" as const })),
+  ];
+}
+
 /** Activity the session hasn't been told about, oldest first. */
-export function undelivered(activity: ActivityByIssue, session: SessionFile): { ticket: Subscription; item: Activity }[] {
+export function undelivered(activity: ActivityByIssue, session: SessionFile): { target: Target; item: Activity }[] {
   const delivered = new Set(session.delivered);
-  return session.tickets
-    .flatMap((ticket) =>
-      (activity[ticket.id] ?? []).filter((item) => item.createdAt >= ticket.cursor && !delivered.has(item.id)).map((item) => ({ ticket, item })),
+  return targets(session)
+    .flatMap((target) =>
+      (activity[target.id] ?? []).filter((item) => item.createdAt >= target.cursor && !delivered.has(item.id)).map((item) => ({ target, item })),
     )
     .sort((a, b) => a.item.createdAt.localeCompare(b.item.createdAt));
 }
@@ -76,25 +113,29 @@ export function undelivered(activity: ActivityByIssue, session: SessionFile): { 
 function describeActivity(item: Activity): string {
   switch (item.kind) {
     case "comment":
-      return `- ${item.actor} commented: ${item.url}`;
+      return `- ${item.actor} ${item.reply ? "replied" : "commented"}: ${item.url}`;
     case "status":
       return `- ${item.actor} changed the status${item.from ? ` from ${item.from}` : ""} to ${item.to ?? "another status"}`;
     case "assignee": {
       const to = item.toMe ? "you" : (item.to ?? "nobody");
       return `- ${item.actor} changed the assignee${item.from ? ` from ${item.from}` : ""} to ${to}`;
     }
+    case "resolved":
+      return `- ${item.actor} resolved a comment thread: ${item.url}`;
+    case "edit":
+      return `- ${item.actor} edited the document`;
   }
 }
 
-/** The message that tells the session about entries, grouped by ticket. */
-export function activityMessage(entries: { ticket: Ticket; item: Activity }[]): string {
-  const lines = ["New activity from others on Linear tickets this session watches:"];
-  const tickets = [...new Map(entries.map(({ ticket }) => [ticket.id, ticket])).values()];
-  for (const ticket of tickets) {
-    lines.push("", `${ticket.identifier} (${ticket.url}):`);
-    for (const { item } of entries.filter((entry) => entry.ticket.id === ticket.id)) lines.push(describeActivity(item));
+/** The message that tells the session about entries, grouped by what they happened to. */
+export function activityMessage(entries: { target: Pick<Target, "id" | "label" | "url">; item: Activity }[]): string {
+  const lines = ["New activity from others on Linear tickets and documents this session watches:"];
+  const watched = [...new Map(entries.map(({ target }) => [target.id, target])).values()];
+  for (const target of watched) {
+    lines.push("", `${target.label} (${target.url}):`);
+    for (const { item } of entries.filter((entry) => entry.target.id === target.id)) lines.push(describeActivity(item));
   }
-  lines.push("", "Fetch the details you need, such as a comment's text, with the Linear tools, and decide whether it changes the work.");
+  lines.push("", "Fetch the details you need, such as a comment's text or a document's changes, with the Linear tools, and decide whether it changes the work.");
   return lines.join("\n");
 }
 
@@ -113,8 +154,9 @@ function safeName(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 128);
 }
 
-function list(tickets: Ticket[]): string {
-  return tickets.length === 0 ? "none" : tickets.map((ticket) => `${ticket.identifier} (${ticket.url})`).join(", ");
+function list(session: SessionFile): string {
+  const all = targets(session);
+  return all.length === 0 ? "none" : all.map((target) => `${target.label} (${target.url})`).join(", ");
 }
 
 export class TicketWatcher {
@@ -125,7 +167,7 @@ export class TicketWatcher {
   private readonly intervalMs: number;
   private readonly watchPath: string;
   private readonly sessionPath: string;
-  private readonly ticketsPath: string;
+  private readonly activityPath: string;
 
   constructor(
     private readonly kit: Kit,
@@ -136,37 +178,41 @@ export class TicketWatcher {
     const session = safeName(kit.session.id);
     this.watchPath = join(options.stateDir, "watch", `${session}.json`);
     this.sessionPath = join(options.stateDir, "sessions", `${session}.json`);
-    this.ticketsPath = join(options.stateDir, "tickets.json");
+    this.activityPath = join(options.stateDir, "activity.json");
   }
 
   /** Registers the watch and unwatch tools. */
   async register(): Promise<void> {
+    const documentReference = t.string({ pattern: DOCUMENT_REFERENCE, maxLength: 2048, description: "A document's URL, or the ID at the end of it" });
     await this.kit.tools.register({
       id: "watch",
-      label: "Watch Linear tickets",
+      label: "Watch Linear tickets and documents",
       description:
-        "Subscribe this session to Linear tickets. When someone else comments on one, changes its status, or changes its assignee, " +
-        "Kit starts a turn here that says who did what, with links. Activity from before the subscription isn't reported. " +
-        `A session watches at most ${MAX_SESSION_TICKETS} tickets; subscriptions last until unwatched, across reloads.`,
+        "Subscribe this session to Linear tickets and documents. Kit starts a turn here that says who did what, with links, " +
+        "when someone else comments on a ticket or changes its status or assignee, or comments on a document, resolves one of " +
+        "its comment threads, or edits it. Activity from before the subscription isn't reported. Give tickets, documents, or both. " +
+        `A session watches at most ${MAX_SUBSCRIPTIONS} tickets and documents together; subscriptions last until unwatched, across reloads.`,
       input: t.object({
-        tickets: t.array(t.string({ pattern: IDENTIFIER, description: "A ticket identifier, such as CCA-2527" }), {
-          minItems: 1,
-          maxItems: MAX_SESSION_TICKETS,
-        }),
+        tickets: t.optional(
+          t.array(t.string({ pattern: IDENTIFIER, description: "A ticket identifier, such as CCA-2527" }), { maxItems: MAX_SUBSCRIPTIONS }),
+        ),
+        documents: t.optional(t.array(documentReference, { maxItems: MAX_SUBSCRIPTIONS })),
       }),
       promptSnippet:
-        "When you start working on a Linear ticket, call linear-notifications__watch with its identifier so you hear about " +
-        "comments and status or assignee changes from others; unwatch it with linear-notifications__unwatch when the work is done.",
-      execute: (input, context) => this.serialize(() => this.watch(input.tickets, context.signal)),
+        "When you start working on a Linear ticket, or on a Linear document such as a spec or plan, call " +
+        "linear-notifications__watch with it so you hear about others' comments and changes; unwatch it with " +
+        "linear-notifications__unwatch when the work is done.",
+      execute: (input, context) => this.serialize(() => this.watch(input.tickets ?? [], input.documents ?? [], context.signal)),
     });
     await this.kit.tools.register({
       id: "unwatch",
-      label: "Unwatch Linear tickets",
-      description: "Unsubscribe this session from Linear tickets it watches. Without tickets, unsubscribes from all of them.",
+      label: "Unwatch Linear tickets and documents",
+      description: "Unsubscribe this session from Linear tickets and documents it watches. Without either, unsubscribes from everything.",
       input: t.object({
-        tickets: t.optional(t.array(t.string({ pattern: IDENTIFIER }), { maxItems: MAX_SESSION_TICKETS })),
+        tickets: t.optional(t.array(t.string({ pattern: IDENTIFIER }), { maxItems: MAX_SUBSCRIPTIONS })),
+        documents: t.optional(t.array(documentReference, { maxItems: MAX_SUBSCRIPTIONS })),
       }),
-      execute: (input) => this.serialize(() => this.unwatch(input.tickets)),
+      execute: (input) => this.serialize(() => this.unwatch(input.tickets, input.documents)),
     });
   }
 
@@ -179,107 +225,161 @@ export class TicketWatcher {
   private readSession(): SessionFile {
     const file = readJSON<Partial<SessionFile>>(this.sessionPath);
     return file?.version === 2 && Array.isArray(file.tickets)
-      ? { version: 2, tickets: file.tickets, delivered: Array.isArray(file.delivered) ? file.delivered : [] }
-      : { version: 2, tickets: [], delivered: [] };
+      ? {
+          version: 2,
+          tickets: file.tickets,
+          documents: Array.isArray(file.documents) ? file.documents : [],
+          delivered: Array.isArray(file.delivered) ? file.delivered : [],
+        }
+      : { version: 2, tickets: [], documents: [], delivered: [] };
   }
 
   private writeSession(session: SessionFile): void {
-    if (session.tickets.length === 0 && session.delivered.length === 0) removeFile(this.sessionPath);
+    if (targets(session).length === 0 && session.delivered.length === 0) removeFile(this.sessionPath);
     else writeJSON(this.sessionPath, session);
   }
 
-  private async watch(identifiers: string[], signal: AbortSignal): Promise<string> {
-    if (!this.options.apiKey) throw new Error("LINEAR_API_KEY isn't set in the Kit server's environment.");
+  private lookupFailure(result: { kind: "auth" | "rate_limited" | "error"; message?: string }, what: string): Error {
+    if (result.kind === "auth") return new Error("Linear rejected LINEAR_API_KEY.");
+    if (result.kind === "rate_limited") return new Error("Linear is rate limiting requests; try again later.");
+    return new Error(`Couldn't look up ${what} in Linear: ${result.message}.`);
+  }
+
+  private async watch(identifiers: string[], references: string[], signal: AbortSignal): Promise<string> {
+    const apiKey = this.options.apiKey;
+    if (!apiKey) throw new Error("LINEAR_API_KEY isn't set in the Kit server's environment.");
+    if (identifiers.length === 0 && references.length === 0) throw new Error("Give at least one ticket or document to watch.");
     const session = this.readSession();
-    const known = new Set(session.tickets.map((ticket) => ticket.identifier.toUpperCase()));
-    const requested = [...new Set(identifiers.map((id) => id.toUpperCase()))];
-    const added: Ticket[] = [];
+    const documents = session.documents ?? [];
+    const lookup = AbortSignal.any([signal, this.signal]);
     const notFound: string[] = [];
-    for (const identifier of requested.filter((id) => !known.has(id))) {
-      const result = await findTicket(this.options.apiKey, this.options.fetcher, identifier, AbortSignal.any([signal, this.signal]));
-      if (result.kind === "auth") throw new Error("Linear rejected LINEAR_API_KEY.");
-      if (result.kind === "rate_limited") throw new Error("Linear is rate limiting requests; try again later.");
-      if (result.kind === "error") throw new Error(`Couldn't look up ${identifier} in Linear: ${result.message}.`);
+    let already = 0;
+
+    const knownTickets = new Set(session.tickets.map((ticket) => ticket.identifier.toUpperCase()));
+    const addedTickets: Ticket[] = [];
+    for (const identifier of [...new Set(identifiers.map((id) => id.toUpperCase()))]) {
+      if (knownTickets.has(identifier)) {
+        already++;
+        continue;
+      }
+      const result = await findTicket(apiKey, this.options.fetcher, identifier, lookup);
+      if (result.kind !== "ok") throw this.lookupFailure(result, identifier);
       if (!result.ticket) notFound.push(identifier);
-      else if (!session.tickets.some((ticket) => ticket.id === result.ticket!.id)) added.push(result.ticket);
+      else if (session.tickets.some((ticket) => ticket.id === result.ticket!.id) || addedTickets.some((ticket) => ticket.id === result.ticket!.id)) already++;
+      else addedTickets.push(result.ticket);
     }
-    if (session.tickets.length + added.length > MAX_SESSION_TICKETS) {
-      throw new Error(`A session watches at most ${MAX_SESSION_TICKETS} tickets; it watches ${session.tickets.length}. Unwatch some first.`);
+
+    const addedDocuments: LinearDocument[] = [];
+    for (const reference of [...new Set(references)]) {
+      const key = documentKey(reference);
+      if (!key) {
+        notFound.push(reference);
+        continue;
+      }
+      if (documents.some((doc) => doc.slugId === key || doc.id === key)) {
+        already++;
+        continue;
+      }
+      const result = await findDocument(apiKey, this.options.fetcher, key, lookup);
+      if (result.kind !== "ok") throw this.lookupFailure(result, reference);
+      if (!result.document) notFound.push(reference);
+      else if (documents.some((doc) => doc.id === result.document!.id) || addedDocuments.some((doc) => doc.id === result.document!.id)) already++;
+      else addedDocuments.push(result.document);
+    }
+
+    const total = targets(session).length + addedTickets.length + addedDocuments.length;
+    if (total > MAX_SUBSCRIPTIONS) {
+      throw new Error(
+        `A session watches at most ${MAX_SUBSCRIPTIONS} tickets and documents together; it watches ${targets(session).length}. Unwatch some first.`,
+      );
     }
     const cursor = new Date(this.options.now()).toISOString();
-    session.tickets.push(...added.map((ticket) => ({ ...ticket, cursor })));
+    session.tickets.push(...addedTickets.map((ticket) => ({ ...ticket, cursor })));
+    session.documents = [...documents, ...addedDocuments.map((doc) => ({ ...doc, cursor }))];
     this.writeSession(session);
     this.heartbeat();
     await this.render();
-    const lines = [`Watching: ${list(session.tickets)}.`];
-    if (added.length < requested.length - notFound.length) lines.push("Tickets already watched keep their subscription.");
+    const lines = [`Watching: ${list(session)}.`];
+    if (already > 0) lines.push("Tickets and documents already watched keep their subscription.");
     if (notFound.length > 0) lines.push(`Not found, or not visible to the API key: ${notFound.join(", ")}.`);
     return lines.join("\n");
   }
 
-  private async unwatch(identifiers: string[] | undefined): Promise<string> {
+  private async unwatch(identifiers: string[] | undefined, references: string[] | undefined): Promise<string> {
     const session = this.readSession();
-    const remove = identifiers?.length ? new Set(identifiers.map((id) => id.toUpperCase())) : null;
-    const removed = session.tickets.filter((ticket) => !remove || remove.has(ticket.identifier.toUpperCase()));
-    session.tickets = session.tickets.filter((ticket) => !removed.includes(ticket));
-    if (session.tickets.length === 0) session.delivered = [];
+    const everything = !identifiers?.length && !references?.length;
+    const tickets = new Set((identifiers ?? []).map((id) => id.toUpperCase()));
+    const keys = new Set((references ?? []).map(documentKey).filter((key): key is string => key !== null));
+    const removedTickets = session.tickets.filter((ticket) => everything || tickets.has(ticket.identifier.toUpperCase()));
+    const removedDocuments = (session.documents ?? []).filter((doc) => everything || keys.has(doc.slugId) || keys.has(doc.id));
+    session.tickets = session.tickets.filter((ticket) => !removedTickets.includes(ticket));
+    session.documents = (session.documents ?? []).filter((doc) => !removedDocuments.includes(doc));
+    if (targets(session).length === 0) session.delivered = [];
     this.writeSession(session);
     this.heartbeat();
     await this.render();
-    return `Stopped watching: ${removed.map((ticket) => ticket.identifier).join(", ") || "none"}.\nWatching: ${list(session.tickets)}.`;
+    const removed = [...removedTickets.map((ticket) => ticket.identifier), ...removedDocuments.map((doc) => `document "${doc.title}"`)];
+    return `Stopped watching: ${removed.join(", ") || "none"}.\nWatching: ${list(session)}.`;
   }
 
-  /** Records which tickets this session watches, for whichever instance fetches. */
+  /** Records what this session watches, for whichever instance fetches. */
   heartbeat(): void {
-    const ticketIds = this.readSession().tickets.map((ticket) => ticket.id);
-    if (ticketIds.length > 0) writeJSON(this.watchPath, { ticketIds, heartbeatAt: this.options.now() } satisfies WatchFile);
-    else removeFile(this.watchPath);
+    const session = this.readSession();
+    const ticketIds = session.tickets.map((ticket) => ticket.id);
+    const documents = (session.documents ?? []).map((doc) => ({ id: doc.id, contentId: doc.contentId }));
+    if (ticketIds.length + documents.length > 0) {
+      writeJSON(this.watchPath, { ticketIds, documents, heartbeatAt: this.options.now() } satisfies WatchFile);
+    } else {
+      removeFile(this.watchPath);
+    }
   }
 
-  /** Fetches activity for every watched ticket when due, unless another instance is. */
+  /** Fetches activity for everything watched when due, unless another instance is. */
   async fetchIfDue(force: boolean): Promise<void> {
     const apiKey = this.options.apiKey;
     if (!apiKey) return;
-    const due = (file: TicketsFile) =>
+    const due = (file: ActivityFile) =>
       force ? file.lastAttemptAt === null || this.options.now() - file.lastAttemptAt >= 30_000 : this.options.now() >= file.nextAttemptAt;
-    if (!due(this.readTickets())) return;
-    const lease = acquireLease(join(this.options.stateDir, "tickets.lock"), this.options.now());
+    if (!due(this.readActivity())) return;
+    const lease = acquireLease(join(this.options.stateDir, "activity.lock"), this.options.now());
     if (!lease) return;
     try {
-      const previous = this.readTickets();
+      const previous = this.readActivity();
       if (!due(previous)) return;
-      const watched = this.watchedTickets();
-      const missing = previous.missing.filter((id) => watched.includes(id));
-      const tickets = watched.filter((id) => !missing.includes(id)).slice(0, MAX_TICKETS);
+      const watched = this.watched();
+      const watchedIds = [...watched.issues, ...watched.documents.map((doc) => doc.id)];
+      const missing = previous.missing.filter((id) => watchedIds.includes(id));
+      const issues = watched.issues.filter((id) => !missing.includes(id)).slice(0, MAX_TARGETS);
+      const documents = watched.documents.filter((doc) => !missing.includes(doc.id)).slice(0, MAX_TARGETS - issues.length);
       const now = this.options.now();
-      if (tickets.length === 0) {
-        writeJSON(this.ticketsPath, { ...previous, activity: {}, missing, lastAttemptAt: now, nextAttemptAt: now + this.intervalMs } satisfies TicketsFile);
+      if (issues.length + documents.length === 0) {
+        writeJSON(this.activityPath, { ...previous, activity: {}, missing, lastAttemptAt: now, nextAttemptAt: now + this.intervalMs } satisfies ActivityFile);
         return;
       }
-      const result = await fetchActivity(apiKey, this.options.fetcher, tickets, this.signal);
+      const result = await fetchActivity(apiKey, this.options.fetcher, { issues, documents }, this.signal, now);
       const after = this.options.now();
       if (result.kind === "ok") {
-        writeJSON(this.ticketsPath, {
+        writeJSON(this.activityPath, {
           activity: result.activity,
           missing: [...missing, ...result.missing],
           lastAttemptAt: after,
           nextAttemptAt: after + this.intervalMs,
           failures: 0,
-        } satisfies TicketsFile);
-        if (result.missing.length > 0) this.options.log(`Linear no longer returns ${result.missing.length} watched ticket(s)`);
+        } satisfies ActivityFile);
+        if (result.missing.length > 0) this.options.log(`Linear no longer returns ${result.missing.length} watched ticket(s) or document(s)`);
       } else {
         const failures = previous.failures + 1;
         const wait = result.kind === "auth" ? 60 * MINUTE : Math.max(result.kind === "rate_limited" ? (result.retryAfterMs ?? 0) : 0, backoff(failures));
-        writeJSON(this.ticketsPath, { ...previous, missing, lastAttemptAt: after, nextAttemptAt: after + wait, failures } satisfies TicketsFile);
-        this.options.log(`couldn't fetch ticket activity: ${result.kind === "error" ? result.message : result.kind}`);
+        writeJSON(this.activityPath, { ...previous, missing, lastAttemptAt: after, nextAttemptAt: after + wait, failures } satisfies ActivityFile);
+        this.options.log(`couldn't fetch watched activity: ${result.kind === "error" ? result.message : result.kind}`);
       }
     } finally {
       lease.release();
     }
   }
 
-  private readTickets(): TicketsFile {
-    const file = readJSON<Partial<TicketsFile>>(this.ticketsPath);
+  private readActivity(): ActivityFile {
+    const file = readJSON<Partial<ActivityFile>>(this.activityPath);
     return {
       activity: file?.activity ?? {},
       missing: Array.isArray(file?.missing) ? file.missing : [],
@@ -289,16 +389,17 @@ export class TicketWatcher {
     };
   }
 
-  /** Issue IDs that live sessions watch. */
-  private watchedTickets(): string[] {
+  /** Tickets and documents that live sessions watch. */
+  private watched(): { issues: string[]; documents: { id: string; contentId: string }[] } {
     const dir = join(this.options.stateDir, "watch");
     const now = this.options.now();
-    const ids = new Set<string>();
+    const issues = new Set<string>();
+    const documents = new Map<string, string>();
     let names: string[] = [];
     try {
       names = readdirSync(dir);
     } catch {
-      return [];
+      return { issues: [], documents: [] };
     }
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
@@ -307,9 +408,10 @@ export class TicketWatcher {
         removeFile(join(dir, name));
         continue;
       }
-      for (const id of watch.ticketIds) if (typeof id === "string") ids.add(id);
+      for (const id of watch.ticketIds) if (typeof id === "string") issues.add(id);
+      for (const doc of watch.documents ?? []) if (typeof doc?.id === "string" && typeof doc?.contentId === "string") documents.set(doc.id, doc.contentId);
     }
-    return [...ids];
+    return { issues: [...issues], documents: [...documents].map(([id, contentId]) => ({ id, contentId })) };
   }
 
   /** Tells the session about new activity when it can start a turn. Serialized. */
@@ -321,17 +423,18 @@ export class TicketWatcher {
   private async deliverOnce(): Promise<void> {
     if (this.signal.aborted) return;
     const session = this.readSession();
-    const entries = undelivered(this.readTickets().activity, session);
-    this.pending = entries.length;
+    const entries = undelivered(this.readActivity().activity, session);
+    // Documents stay out of the footer, so only ticket activity counts there.
+    this.pending = entries.filter((entry) => entry.target.kind === "ticket").length;
     if (entries.length > 0) {
       const items = entries.map((entry) => entry.item);
       try {
         await this.kit.session.submitMessage(activityMessage(entries), { idempotencyKey: deliveryKey(items), signal: this.signal });
         const latest = new Map<string, string>();
-        for (const { ticket, item } of entries) latest.set(ticket.id, item.createdAt);
-        for (const ticket of session.tickets) {
-          const cursor = latest.get(ticket.id);
-          if (cursor && cursor > ticket.cursor) ticket.cursor = cursor;
+        for (const { target, item } of entries) latest.set(target.id, item.createdAt);
+        for (const subscription of [...session.tickets, ...(session.documents ?? [])]) {
+          const cursor = latest.get(subscription.id);
+          if (cursor && cursor > subscription.cursor) subscription.cursor = cursor;
         }
         session.delivered = [...session.delivered, ...items.map((item) => item.id)].slice(-KEEP_DELIVERED);
         this.writeSession(session);
@@ -339,14 +442,14 @@ export class TicketWatcher {
       } catch (error) {
         // A busy session gets the activity after its turn; Kit doesn't queue it.
         if (!isTryLater(error, "session_busy") && !this.signal.aborted) {
-          this.options.log(`couldn't tell the session about ticket activity: ${error instanceof Error ? error.message : "unknown error"}`);
+          this.options.log(`couldn't tell the session about watched activity: ${error instanceof Error ? error.message : "unknown error"}`);
         }
       }
     }
     await this.render();
   }
 
-  /** Shows the watched tickets, such as `CCA-1 +2`, and undelivered activity. */
+  /** Shows the watched tickets, such as `CCA-1 +2`, and their undelivered activity. Documents stay out. */
   async render(): Promise<void> {
     if (this.signal.aborted) return;
     const tickets = this.readSession().tickets;
